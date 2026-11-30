@@ -1,0 +1,629 @@
+// ============================================================================
+// KONFIGURACJA APLIKACJI (EDYTUJ TUTAJ PRZED WRZUCENIEM NA GITHUB)
+// ============================================================================
+const CONFIG = {
+  // Wklej adres URL swojej darmowej bazy Firebase Realtime Database (bez ukośnika na końcu),
+  // np. "https://tyskie-bary-default-rtdb.europe-west1.firebasedatabase.app"
+  // Jeśli pole jest puste "", aplikacja zapisuje oceny testowo w pamięci przeglądarki.
+  FIREBASE_DB_URL: "",
+
+  // Indywidualne kody logowania dla Ciebie i znajomych:
+  USERS: {
+    "TYCHY1":  { id: "u1", name: "Organizator", avatar: "👑" },
+    "MAREK77": { id: "u2", name: "Marek",       avatar: "🍺" },
+    "KASIA88": { id: "u3", name: "Kasia",       avatar: "🍻" },
+    "TOMEK99": { id: "u4", name: "Tomek",       avatar: "🥨" },
+    "ANIA55":  { id: "u5", name: "Ania",        avatar: "🍹" }
+  },
+
+  // Środek mapy – Tychy
+  TYCHY_CENTER: [50.1245, 18.9900],
+  DEFAULT_ZOOM: 13
+};
+
+const CATEGORIES = [
+  { key: "cena",        label: "💰 Cena i opłacalność", optional: false },
+  { key: "piwo",        label: "🍺 Dobre piwo / wybór", optional: false },
+  { key: "jedzenie",    label: "🍔 Jedzenie / przekąski", optional: true },
+  { key: "lokalizacja", label: "📍 Lokalizacja i dojazd", optional: false },
+  { key: "klimat",      label: "🎶 Klimat i obsługa",   optional: false }
+];
+
+// ============================================================================
+// STAN APLIKACJI
+// ============================================================================
+let map;
+let markersLayer;
+let currentUser = null;
+let osmBars = [];
+let customBars = {};
+let ratings = {};
+let selectedBarId = null;
+let isAddingBarMode = false;
+let pendingCoords = null;
+
+// ============================================================================
+// INICJALIZACJA
+// ============================================================================
+document.addEventListener("DOMContentLoaded", () => {
+  initMap();
+  bindEvents();
+  restoreSession();
+  loadAllData(false);
+});
+
+function initMap() {
+  map = L.map("map").setView(CONFIG.TYCHY_CENTER, CONFIG.DEFAULT_ZOOM);
+
+  L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxZoom: 19,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+  }).addTo(map);
+
+  markersLayer = L.layerGroup().addTo(map);
+
+  map.on("click", (e) => {
+    if (!isAddingBarMode) return;
+    pendingCoords = e.latlng;
+    toggleAddMode(false);
+    document.getElementById("new-bar-name").value = "";
+    document.getElementById("new-bar-address").value = "";
+    document.getElementById("add-bar-modal").classList.remove("hidden");
+  });
+}
+
+function bindEvents() {
+  // Logowanie
+  document.getElementById("login-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const rawCode = document.getElementById("pin-input").value.trim().toUpperCase();
+    const matched = Object.entries(CONFIG.USERS).find(
+      ([code]) => code.toUpperCase() === rawCode
+    );
+
+    if (!matched) {
+      document.getElementById("login-error").classList.remove("hidden");
+      return;
+    }
+
+    document.getElementById("login-error").classList.add("hidden");
+    localStorage.setItem("tychy_session_code", matched[0]);
+    setLoggedUser(matched[1]);
+  });
+
+  document.getElementById("logout-btn").addEventListener("click", () => {
+    localStorage.removeItem("tychy_session_code");
+    currentUser = null;
+    document.getElementById("pin-input").value = "";
+    document.getElementById("login-modal").classList.remove("hidden");
+  });
+
+  // Pasek narzędzi
+  document.getElementById("add-bar-btn").addEventListener("click", () => {
+    toggleAddMode(!isAddingBarMode);
+  });
+
+  document.getElementById("cancel-mode-btn").addEventListener("click", () => {
+    toggleAddMode(false);
+  });
+
+  document.getElementById("refresh-btn").addEventListener("click", () => {
+    loadAllData(true);
+  });
+
+  document.getElementById("locate-btn").addEventListener("click", () => {
+    map.locate({ setView: true, maxZoom: 16 });
+  });
+
+  map.on("locationfound", (e) => {
+    L.circleMarker(e.latlng, {
+      radius: 8,
+      color: "#3b82f6",
+      fillColor: "#60a5fa",
+      fillOpacity: 0.9
+    }).addTo(map).bindPopup("Twoja pozycja").openPopup();
+  });
+
+  // Modal dodawania baru
+  document.getElementById("cancel-add-bar").addEventListener("click", () => {
+    document.getElementById("add-bar-modal").classList.add("hidden");
+  });
+
+  document.getElementById("add-bar-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!pendingCoords || !currentUser) return;
+
+    const name = document.getElementById("new-bar-name").value.trim();
+    const address = document.getElementById("new-bar-address").value.trim() || "Tychy (dodany ręcznie)";
+    const id = "custom_" + Date.now();
+
+    const newBar = {
+      id,
+      name,
+      address,
+      lat: pendingCoords.lat,
+      lng: pendingCoords.lng,
+      addedBy: currentUser.name,
+      isCustom: true
+    };
+
+    await saveCustomBar(newBar);
+    document.getElementById("add-bar-modal").classList.add("hidden");
+    renderAll();
+    openBarDetail(id);
+  });
+
+  // Filtry listy
+  document.getElementById("search-input").addEventListener("input", renderBarList);
+  document.getElementById("filter-select").addEventListener("change", renderBarList);
+  document.getElementById("sort-select").addEventListener("change", renderBarList);
+}
+
+function restoreSession() {
+  const savedCode = localStorage.getItem("tychy_session_code");
+  if (savedCode && CONFIG.USERS[savedCode]) {
+    setLoggedUser(CONFIG.USERS[savedCode]);
+  }
+}
+
+function setLoggedUser(userObj) {
+  currentUser = userObj;
+  document.getElementById("current-user-badge").textContent = `${userObj.avatar} ${userObj.name}`;
+  document.getElementById("login-modal").classList.add("hidden");
+  if (selectedBarId) openBarDetail(selectedBarId);
+}
+
+function toggleAddMode(active) {
+  isAddingBarMode = active;
+  document.getElementById("add-mode-banner").classList.toggle("hidden", !active);
+  document.getElementById("map").style.cursor = active ? "crosshair" : "";
+}
+
+// ============================================================================
+// POBIERANIE BARÓW W TYCHACH (OPENSTREETMAP) + BAZA OCEN (FIREBASE / LOCAL)
+// ============================================================================
+async function loadAllData(forceOsmRefresh) {
+  updateStatus("Synchronizacja...");
+
+  // 1. Wczytaj pamięć podręczną barów z OSM, aby interfejs pojawił się błyskawicznie
+  const cachedOsm = localStorage.getItem("tychy_osm_bars_v1");
+  if (cachedOsm && !forceOsmRefresh) {
+    try {
+      osmBars = JSON.parse(cachedOsm);
+    } catch (_) {
+      osmBars = [];
+    }
+  }
+
+  // 2. Pobierz oceny i własne bary znajomych
+  await loadSharedState();
+  renderAll();
+
+  // 3. Jeśli brak cache OSM lub wymuszono odświeżenie – pobierz aktualne lokale z Tychów
+  if (osmBars.length === 0 || forceOsmRefresh) {
+    await fetchTychyBarsFromOSM();
+    renderAll();
+  }
+
+  const modeLabel = isCloudEnabled() ? "☁️ Chmura ekipy" : "💾 Tryb lokalny";
+  updateStatus(`${modeLabel} • ${getAllBars().length} lokali`);
+}
+
+async function fetchTychyBarsFromOSM() {
+  // Obszar Tychów (od Paprocan/Cielmic po Wilkowyje i od Żwakowa po Urbanowice)
+  const query = `
+    [out:json][timeout:20];
+    (
+      node["amenity"~"^(bar|pub|biergarten)$"](50.080,18.930,50.168,19.060);
+      way["amenity"~"^(bar|pub|biergarten)$"](50.080,18.930,50.168,19.060);
+      node["craft"="brewery"](50.080,18.930,50.168,19.060);
+      way["craft"="brewery"](50.080,18.930,50.168,19.060);
+    );
+    out center;
+  `;
+
+  const endpoints = [
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter"
+  ];
+
+  for (const url of endpoints) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
+
+      const res = await fetch(url, {
+        method: "POST",
+        body: "data=" + encodeURIComponent(query),
+        signal: controller.signal
+      });
+      clearTimeout(timer);
+
+      if (!res.ok) continue;
+      const data = await res.json();
+
+      const parsed = [];
+      const seenNamesCoords = new Set();
+
+      for (const el of data.elements || []) {
+        if (!el.tags || !el.tags.name) continue;
+        const lat = el.lat || (el.center && el.center.lat);
+        const lng = el.lon || (el.center && el.center.lon);
+        if (!lat || !lng) continue;
+
+        const dedupKey = `${el.tags.name.toLowerCase()}_${lat.toFixed(3)}`;
+        if (seenNamesCoords.has(dedupKey)) continue;
+        seenNamesCoords.add(dedupKey);
+
+        const street = [el.tags["addr:street"], el.tags["addr:housenumber"]]
+          .filter(Boolean)
+          .join(" ");
+
+        parsed.push({
+          id: `osm_${el.type}_${el.id}`,
+          name: el.tags.name,
+          address: street || "Tychy",
+          lat,
+          lng,
+          isCustom: false
+        });
+      }
+
+      if (parsed.length > 0) {
+        osmBars = parsed;
+        localStorage.setItem("tychy_osm_bars_v1", JSON.stringify(parsed));
+        return;
+      }
+    } catch (_) {
+      // Spróbuj kolejnego serwera lustrzanego Overpass
+    }
+  }
+}
+
+function isCloudEnabled() {
+  return Boolean(CONFIG.FIREBASE_DB_URL && CONFIG.FIREBASE_DB_URL.startsWith("https://"));
+}
+
+function cleanDbUrl() {
+  return CONFIG.FIREBASE_DB_URL.replace(/\/+$/, "");
+}
+
+async function loadSharedState() {
+  if (isCloudEnabled()) {
+    try {
+      const res = await fetch(`${cleanDbUrl()}/.json`);
+      if (res.ok) {
+        const data = (await res.json()) || {};
+        customBars = data.customBars || {};
+        ratings = data.ratings || {};
+        return;
+      }
+    } catch (err) {
+      console.error("Błąd połączenia z Firebase, przełączam na pamięć lokalną:", err);
+    }
+  }
+
+  customBars = JSON.parse(localStorage.getItem("tychy_custom_bars") || "{}");
+  ratings = JSON.parse(localStorage.getItem("tychy_ratings") || "{}");
+}
+
+async function saveCustomBar(barObj) {
+  customBars[barObj.id] = barObj;
+  localStorage.setItem("tychy_custom_bars", JSON.stringify(customBars));
+
+  if (isCloudEnabled()) {
+    await fetch(`${cleanDbUrl()}/customBars/${barObj.id}.json`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(barObj)
+    });
+  }
+}
+
+async function saveUserRating(barId, ratingPayload) {
+  if (!ratings[barId]) ratings[barId] = {};
+  ratings[barId][currentUser.id] = ratingPayload;
+  localStorage.setItem("tychy_ratings", JSON.stringify(ratings));
+
+  if (isCloudEnabled()) {
+    await fetch(`${cleanDbUrl()}/ratings/${barId}/${currentUser.id}.json`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(ratingPayload)
+    });
+  }
+}
+
+// ============================================================================
+// OBLICZANIE ŚREDNICH I RENDEROWANIE INTERFEJSU
+// ============================================================================
+function getAllBars() {
+  const merged = [...osmBars, ...Object.values(customBars)];
+  return merged.map((bar) => {
+    const barRatingsObj = ratings[bar.id] || {};
+    const reviews = Object.values(barRatingsObj);
+    const stats = computeBarStats(reviews);
+    return { ...bar, reviews, stats };
+  });
+}
+
+function computeBarStats(reviews) {
+  const catAvg = {};
+  CATEGORIES.forEach((c) => {
+    const valid = reviews.map((r) => Number(r[c.key] || 0)).filter((v) => v > 0);
+    catAvg[c.key] = valid.length
+      ? valid.reduce((a, b) => a + b, 0) / valid.length
+      : 0;
+  });
+
+  const userAverages = reviews.map((r) => {
+    const vals = CATEGORIES.map((c) => Number(r[c.key] || 0)).filter((v) => v > 0);
+    return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : 0;
+  }).filter((v) => v > 0);
+
+  const overall = userAverages.length
+    ? userAverages.reduce((a, b) => a + b, 0) / userAverages.length
+    : 0;
+
+  return { overall, count: reviews.length, catAvg };
+}
+
+function renderAll() {
+  renderMarkers();
+  renderBarList();
+  if (selectedBarId) {
+    openBarDetail(selectedBarId, false);
+  }
+}
+
+function renderMarkers() {
+  markersLayer.clearLayers();
+  const bars = getAllBars();
+
+  bars.forEach((bar) => {
+    const hasRating = bar.stats.count > 0;
+    const scoreText = hasRating ? bar.stats.overall.toFixed(1) : "?";
+    let pinClass = "map-pin";
+    if (hasRating) {
+      pinClass += bar.stats.overall >= 4.0 ? " rated-high" : " rated-mid";
+    }
+
+    const icon = L.divIcon({
+      className: "",
+      html: `<div class="${pinClass}">🍺 ${scoreText}</div>`,
+      iconSize: [58, 26],
+      iconAnchor: [29, 13]
+    });
+
+    const marker = L.marker([bar.lat, bar.lng], { icon });
+    marker.on("click", () => openBarDetail(bar.id, true));
+    marker.bindTooltip(escapeHtml(bar.name), { direction: "top", offset: [0, -10] });
+    markersLayer.addLayer(marker);
+  });
+}
+
+function renderBarList() {
+  const query = document.getElementById("search-input").value.trim().toLowerCase();
+  const filterVal = document.getElementById("filter-select").value;
+  const sortVal = document.getElementById("sort-select").value;
+
+  let bars = getAllBars().filter((b) => {
+    if (query && !b.name.toLowerCase().includes(query) && !b.address.toLowerCase().includes(query)) {
+      return false;
+    }
+    if (filterVal === "rated" && b.stats.count === 0) return false;
+    if (filterVal === "unrated" && b.stats.count > 0) return false;
+    return true;
+  });
+
+  bars.sort((a, b) => {
+    if (sortVal === "name") return a.name.localeCompare(b.name, "pl");
+    if (sortVal === "overall") return b.stats.overall - a.stats.overall || b.stats.count - a.stats.count;
+    return (b.stats.catAvg[sortVal] || 0) - (a.stats.catAvg[sortVal] || 0);
+  });
+
+  const listEl = document.getElementById("bar-list");
+  if (bars.length === 0) {
+    listEl.innerHTML = `<p class="muted" style="padding:12px;">Brak barów spełniających kryteria.</p>`;
+    return;
+  }
+
+  listEl.innerHTML = bars.map((bar) => {
+    const hasRating = bar.stats.count > 0;
+    const badgeClass = !hasRating
+      ? "score-badge"
+      : bar.stats.overall >= 4.0
+        ? "score-badge high"
+        : "score-badge mid";
+
+    return `
+      <div class="bar-card" data-id="${escapeHtml(bar.id)}">
+        <div>
+          <h3>${escapeHtml(bar.name)}</h3>
+          <div class="bar-meta">
+            ${escapeHtml(bar.address)} • ${hasRating ? `${bar.stats.count} ocen(y)` : "Brak ocen"}
+          </div>
+        </div>
+        <div class="${badgeClass}">
+          ${hasRating ? "★ " + bar.stats.overall.toFixed(1) : "Nowy"}
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  listEl.querySelectorAll(".bar-card").forEach((card) => {
+    card.addEventListener("click", () => openBarDetail(card.dataset.id, true));
+  });
+}
+
+// ============================================================================
+// WIDOK SZCZEGÓŁÓW I FORMULARZ OCENY
+// ============================================================================
+function openBarDetail(barId, flyToMarker = false) {
+  const bar = getAllBars().find((b) => b.id === barId);
+  if (!bar) return;
+
+  selectedBarId = barId;
+  if (flyToMarker) {
+    map.flyTo([bar.lat, bar.lng], 16, { duration: 0.6 });
+  }
+
+  document.getElementById("list-view").classList.add("hidden");
+  const detailEl = document.getElementById("detail-view");
+  detailEl.classList.remove("hidden");
+
+  const myExisting = (currentUser && ratings[bar.id] && ratings[bar.id][currentUser.id]) || {
+    cena: 4,
+    piwo: 4,
+    jedzenie: 0,
+    lokalizacja: 4,
+    klimat: 4,
+    comment: ""
+  };
+
+  const gmapsUrl = `https://www.google.com/maps/search/?api=1&query=${bar.lat},${bar.lng}`;
+
+  detailEl.innerHTML = `
+    <div class="detail-header">
+      <button id="back-to-list" class="btn-secondary">← Wróć do listy</button>
+      <h2>${escapeHtml(bar.name)}</h2>
+      <p class="muted">
+        ${escapeHtml(bar.address)} •
+        <a href="${gmapsUrl}" target="_blank" rel="noopener" style="color: var(--accent);">Nawiguj w Google Maps ↗</a>
+      </p>
+    </div>
+
+    <div class="category-bars">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+        <strong>Średnia ekipy (${bar.stats.count} ocen)</strong>
+        <strong style="color:var(--accent); font-size:1.15rem;">
+          ${bar.stats.count ? "★ " + bar.stats.overall.toFixed(2) + " / 5" : "Brak ocen"}
+        </strong>
+      </div>
+      ${CATEGORIES.map((c) => {
+        const val = bar.stats.catAvg[c.key];
+        const pct = val ? Math.round((val / 5) * 100) : 0;
+        return `
+          <div class="cat-row">
+            <div class="cat-row-top">
+              <span>${c.label}</span>
+              <strong>${val ? val.toFixed(1) : "—"}</strong>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" style="width:${pct}%"></div>
+            </div>
+          </div>
+        `;
+      }).join("")}
+    </div>
+
+    <form id="rate-bar-form" class="rating-box">
+      <strong>Twoja ocena (${currentUser ? escapeHtml(currentUser.name) : "Zaloguj się"})</strong>
+      ${CATEGORIES.map((c) => renderStarSelector(c, myExisting[c.key])).join("")}
+      <div class="rate-field">
+        <span>💬 Krótki komentarz dla znajomych (opcjonalnie)</span>
+        <textarea id="rate-comment" rows="2" placeholder="np. Świetne lane Tyskie z tanka, tanie frytki">${escapeHtml(myExisting.comment || "")}</textarea>
+      </div>
+      <button type="submit" class="btn-primary full-width">Zapisz moją ocenę</button>
+    </form>
+
+    <div>
+      <strong style="display:block; margin-bottom:8px;">Oceny znajomych (${bar.reviews.length})</strong>
+      ${bar.reviews.length === 0
+        ? `<p class="muted">Nikt ze znajomych jeszcze nie ocenił tego miejsca. Bądź pierwszy!</p>`
+        : bar.reviews.map((rev) => `
+            <div class="review-card">
+              <div class="review-top">
+                <span>${escapeHtml(rev.userAvatar || "🍺")} ${escapeHtml(rev.userName)}</span>
+                <span class="muted">${escapeHtml(rev.updatedAt || "")}</span>
+              </div>
+              <div class="review-tags">
+                <span>Cena: ${rev.cena}/5</span>
+                <span>Piwo: ${rev.piwo}/5</span>
+                <span>Jedzenie: ${rev.jedzenie ? rev.jedzenie + "/5" : "brak"}</span>
+                <span>Lokalizacja: ${rev.lokalizacja}/5</span>
+                <span>Klimat: ${rev.klimat}/5</span>
+              </div>
+              ${rev.comment ? `<p>${escapeHtml(rev.comment)}</p>` : ""}
+            </div>
+          `).join("")
+      }
+    </div>
+  `;
+
+  document.getElementById("back-to-list").addEventListener("click", () => {
+    selectedBarId = null;
+    detailEl.classList.add("hidden");
+    document.getElementById("list-view").classList.remove("hidden");
+  });
+
+  // Obsługa klikania przycisków ocen 1–5
+  detailEl.querySelectorAll(".star-buttons").forEach((group) => {
+    group.querySelectorAll(".star-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        group.querySelectorAll(".star-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        group.dataset.value = btn.dataset.val;
+      });
+    });
+  });
+
+  // Zapis oceny
+  document.getElementById("rate-bar-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (!currentUser) return;
+
+    const payload = {
+      userName: currentUser.name,
+      userAvatar: currentUser.avatar,
+      comment: document.getElementById("rate-comment").value.trim(),
+      updatedAt: new Date().toLocaleDateString("pl-PL")
+    };
+
+    CATEGORIES.forEach((c) => {
+      const group = detailEl.querySelector(`.star-buttons[data-cat="${c.key}"]`);
+      payload[c.key] = Number(group.dataset.value || 0);
+    });
+
+    const submitBtn = e.target.querySelector('button[type="submit"]');
+    submitBtn.textContent = "Zapisywanie...";
+    submitBtn.disabled = true;
+
+    await saveUserRating(bar.id, payload);
+    renderAll();
+  });
+}
+
+function renderStarSelector(cat, currentVal) {
+  const val = Number(currentVal ?? (cat.optional ? 0 : 4));
+  const options = cat.optional ? [0, 1, 2, 3, 4, 5] : [1, 2, 3, 4, 5];
+
+  return `
+    <div class="rate-field">
+      <span>${cat.label}</span>
+      <div class="star-buttons" data-cat="${cat.key}" data-value="${val}">
+        ${options.map((num) => `
+          <button type="button" class="star-btn ${val === num ? "active" : ""}" data-val="${num}">
+            ${num === 0 ? "Brak" : num + " ★"}
+          </button>
+        `).join("")}
+      </div>
+    </div>
+  `;
+}
+
+// ============================================================================
+// FUNKCJE POMOCNICZE
+// ============================================================================
+function updateStatus(text) {
+  document.getElementById("sync-status").textContent = text;
+}
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
+}

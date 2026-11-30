@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tyskie Bary – Mapa i Oceny Ekipy</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- Ekran logowania kodem -->
+  <div id="login-modal" class="modal-backdrop">
+    <div class="modal-card">
+      <div class="logo-big">🍺</div>
+      <h1>Tyskie Bary</h1>
+      <p class="muted">Wpisz swój indywidualny kod ekipy, aby oceniać lokale w Tychach.</p>
+      <form id="login-form">
+        <input
+          type="password"
+          id="pin-input"
+          placeholder="Twój kod dostępu (np. MAREK77)"
+          autocomplete="off"
+          required
+        />
+        <div id="login-error" class="error-msg hidden">Nieprawidłowy kod dostępu.</div>
+        <button type="submit" class="btn-primary full-width">Wejdź do mapy</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal dodawania własnego baru -->
+  <div id="add-bar-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <h2>Dodaj lokal na mapie</h2>
+      <p class="muted">Ten bar będzie widoczny dla wszystkich znajomych.</p>
+      <form id="add-bar-form">
+        <label>Nazwa baru / lokalu</label>
+        <input type="text" id="new-bar-name" placeholder="np. Pub pod Browarem" required />
+        <label>Adres lub krótki opis orientacyjny</label>
+        <input type="text" id="new-bar-address" placeholder="np. al. Niepodległości 42" />
+        <div class="modal-actions">
+          <button type="button" id="cancel-add-bar" class="btn-secondary">Anuluj</button>
+          <button type="submit" class="btn-primary">Zapisz bar</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Górny pasek nawigacji -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-icon">🍺</span>
+      <div>
+        <strong>Tyskie Bary</strong>
+        <span id="sync-status" class="status-pill">Ładowanie...</span>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <button id="locate-btn" class="btn-secondary" title="Pokaż moją lokalizację">📍 Blisko mnie</button>
+      <button id="add-bar-btn" class="btn-primary">➕ Dodaj bar</button>
+      <button id="refresh-btn" class="btn-secondary" title="Odśwież dane">🔄</button>
+      <div class="user-chip">
+        <span id="current-user-badge">Gość</span>
+        <button id="logout-btn" class="btn-link" title="Wyloguj">Wyloguj</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Pasek informacyjny podczas klikania nowego baru na mapie -->
+  <div id="add-mode-banner" class="add-banner hidden">
+    <span>🎯 Kliknij w wybrane miejsce na mapie Tychów, aby postawić nowy bar.</span>
+    <button id="cancel-mode-btn" class="btn-secondary small">Anuluj</button>
+  </div>
+
+  <!-- Główny układ: panel boczny + mapa -->
+  <main class="layout">
+    <aside class="sidebar">
+      <!-- Widok listy barów -->
+      <div id="list-view">
+        <div class="filters">
+          <input type="search" id="search-input" placeholder="Szukaj baru w Tychach..." />
+          <div class="filter-row">
+            <select id="filter-select">
+              <option value="all">Wszystkie lokale</option>
+              <option value="rated">Ocenione przez ekipę</option>
+              <option value="unrated">Do przetestowania</option>
+            </select>
+            <select id="sort-select">
+              <option value="overall">Najwyższa średnia</option>
+              <option value="piwo">Najlepsze piwo</option>
+              <option value="cena">Najlepsza cena</option>
+              <option value="jedzenie">Najlepsze jedzenie</option>
+              <option value="lokalizacja">Najlepsza lokalizacja</option>
+              <option value="name">Alfabetycznie (A–Z)</option>
+            </select>
+          </div>
+        </div>
+        <div id="bar-list" class="bar-list"></div>
+      </div>
+
+      <!-- Widok szczegółów i oceniania wybranego baru -->
+      <div id="detail-view" class="detail-view hidden"></div>
+    </aside>
+
+    <section class="map-wrapper">
+      <div id="map"></div>
+    </section>
+  </main>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
