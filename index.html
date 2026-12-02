@@ -222,5 +222,13 @@
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="app.js?v=8"></script>
+
+  <script>
+    if (location.search.includes("qa=1")) {
+      const s = document.createElement("script");
+      s.src = "qa-bot.js?v=" + Date.now();
+      document.body.appendChild(s);
+    }
+  </script>
 </body>
 </html>
