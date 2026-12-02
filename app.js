@@ -1,8 +1,10 @@
 // ============================================================================
-// KONFIGURACJA PRYWATNA
+// KONFIGURACJA PRYWATNA (WERSJA v3)
 // ============================================================================
+const APP_VERSION = "v3";
+
 const CONFIG = {
-  // Wpisz swój kod dostępu w cudzysłowie (lub użyj skrótu SHA-256 poniżej):
+  // Wpisz swój kod dostępu w cudzysłowie:
   ACCESS_CODE: "TYCHY1",
   ACCESS_CODE_SHA256: "",
 
@@ -21,7 +23,7 @@ const CATEGORIES = [
 
 const STORAGE_KEYS = {
   SESSION: "tychy_solo_unlocked",
-  OSM_CACHE: "tychy_solo_osm_v2",
+  OSM_CACHE: "tychy_solo_osm_v3",
   USER_DATA: "tychy_solo_userdata_v1"
 };
 
@@ -32,7 +34,7 @@ let map;
 let markersLayer;
 let isUnlocked = false;
 let osmBars = [];
-let osmLoadError = false;
+let osmLoadError = "";
 let userData = {
   customBars: {},
   ratings: {},
@@ -46,11 +48,33 @@ let pendingCoords = null;
 // INICJALIZACJA
 // ============================================================================
 document.addEventListener("DOMContentLoaded", () => {
+  ensureExtraFilterOptions();
   initMap();
   bindEvents();
   restoreSession();
   loadAllData(false);
 });
+
+function ensureExtraFilterOptions() {
+  const filterSelect = document.getElementById("filter-select");
+  if (!filterSelect) return;
+
+  const allOpt = filterSelect.querySelector('option[value="all"]');
+  if (allOpt) {
+    allOpt.textContent = "Wszystkie lokale (bary + gastro)";
+  }
+
+  if (!filterSelect.querySelector('option[value="bars_only"]')) {
+    const barsOpt = document.createElement("option");
+    barsOpt.value = "bars_only";
+    barsOpt.textContent = "🍺 Tylko bary, puby i browary";
+    if (allOpt && allOpt.nextSibling) {
+      filterSelect.insertBefore(barsOpt, allOpt.nextSibling);
+    } else {
+      filterSelect.appendChild(barsOpt);
+    }
+  }
+}
 
 function initMap() {
   map = L.map("map").setView(CONFIG.TYCHY_CENTER, CONFIG.DEFAULT_ZOOM);
@@ -62,18 +86,40 @@ function initMap() {
 
   markersLayer = L.layerGroup().addTo(map);
 
-  map.on("click", (e) => {
+  // Kliknięcie na mapę w trybie "Dodaj bar" automatycznie pobiera nazwę i ulicę z punktu
+  map.on("click", async (e) => {
     if (!isAddingBarMode || !isUnlocked) return;
     pendingCoords = e.latlng;
     toggleAddMode(false);
-    document.getElementById("new-bar-name").value = "";
-    document.getElementById("new-bar-address").value = "";
+
+    const nameInput = document.getElementById("new-bar-name");
+    const addrInput = document.getElementById("new-bar-address");
+    nameInput.value = "";
+    addrInput.value = "Odczytywanie adresu z mapy...";
     document.getElementById("add-bar-modal").classList.remove("hidden");
+
+    try {
+      const res = await fetch(
+        `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${e.latlng.lat}&lon=${e.latlng.lng}&zoom=18&addressdetails=1`
+      );
+      if (res.ok) {
+        const info = await res.json();
+        if (info.name && !nameInput.value) {
+          nameInput.value = info.name;
+        }
+        const a = info.address || {};
+        const street = [a.road || a.pedestrian, a.house_number].filter(Boolean).join(" ");
+        addrInput.value = street || "Tychy";
+      } else {
+        addrInput.value = "";
+      }
+    } catch (_) {
+      addrInput.value = "";
+    }
   });
 }
 
 function bindEvents() {
-  // Logowanie jednym kodem
   document.getElementById("login-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const inputVal = document.getElementById("pin-input").value.trim();
@@ -96,34 +142,35 @@ function bindEvents() {
     document.getElementById("login-modal").classList.remove("hidden");
   });
 
-  // Generator skrótu SHA-256 pod publicznego GitHuba
-  document.getElementById("open-hash-btn").addEventListener("click", () => {
-    document.getElementById("hash-pin-input").value = "";
-    document.getElementById("hash-output").classList.add("hidden");
-    document.getElementById("hash-modal").classList.remove("hidden");
-  });
+  const openHashBtn = document.getElementById("open-hash-btn");
+  if (openHashBtn) {
+    openHashBtn.addEventListener("click", () => {
+      document.getElementById("hash-pin-input").value = "";
+      document.getElementById("hash-output").classList.add("hidden");
+      document.getElementById("hash-modal").classList.remove("hidden");
+    });
 
-  document.getElementById("close-hash-modal").addEventListener("click", () => {
-    document.getElementById("hash-modal").classList.add("hidden");
-  });
+    document.getElementById("close-hash-modal").addEventListener("click", () => {
+      document.getElementById("hash-modal").classList.add("hidden");
+    });
 
-  document.getElementById("hash-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const secret = document.getElementById("hash-pin-input").value.trim();
-    const out = document.getElementById("hash-output");
-    out.classList.remove("hidden");
+    document.getElementById("hash-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const secret = document.getElementById("hash-pin-input").value.trim();
+      const out = document.getElementById("hash-output");
+      out.classList.remove("hidden");
 
-    if (!window.crypto || !window.crypto.subtle) {
-      out.value = "Otwórz stronę przez HTTPS (np. na GitHub Pages), aby wygenerować skrót SHA-256.";
-      return;
-    }
+      if (!window.crypto || !window.crypto.subtle) {
+        out.value = "Otwórz stronę przez HTTPS (np. na GitHub Pages), aby wygenerować skrót SHA-256.";
+        return;
+      }
 
-    const hash = await sha256Hex(secret);
-    out.value = `ACCESS_CODE: "",\nACCESS_CODE_SHA256: "${hash}",`;
-    out.select();
-  });
+      const hash = await sha256Hex(secret);
+      out.value = `ACCESS_CODE: "",\nACCESS_CODE_SHA256: "${hash}",`;
+      out.select();
+    });
+  }
 
-  // Pasek narzędzi
   document.getElementById("add-bar-btn").addEventListener("click", () => {
     toggleAddMode(!isAddingBarMode);
   });
@@ -149,14 +196,12 @@ function bindEvents() {
     }).addTo(map).bindPopup("Twoja pozycja").openPopup();
   });
 
-  // Eksport i import kopii zapasowej (.json)
   document.getElementById("export-btn").addEventListener("click", exportBackupJson);
   document.getElementById("import-btn").addEventListener("click", () => {
     document.getElementById("import-file-input").click();
   });
   document.getElementById("import-file-input").addEventListener("change", importBackupJson);
 
-  // Dodawanie własnego baru
   document.getElementById("cancel-add-bar").addEventListener("click", () => {
     document.getElementById("add-bar-modal").classList.add("hidden");
   });
@@ -175,6 +220,7 @@ function bindEvents() {
       address,
       lat: pendingCoords.lat,
       lng: pendingCoords.lng,
+      venueType: "bar",
       isCustom: true
     };
 
@@ -184,9 +230,8 @@ function bindEvents() {
     openBarDetail(id, true);
   });
 
-  // Wyszukiwarka i filtry
-  document.getElementById("search-input").addEventListener("input", renderBarList);
-  document.getElementById("filter-select").addEventListener("change", renderBarList);
+  document.getElementById("search-input").addEventListener("input", renderAll);
+  document.getElementById("filter-select").addEventListener("change", renderAll);
   document.getElementById("sort-select").addEventListener("change", renderBarList);
 }
 
@@ -230,10 +275,10 @@ function toggleAddMode(active) {
 }
 
 // ============================================================================
-// DANE LOKALNE + POBIERANIE BARÓW Z OPENSTREETMAP (TYCHY)
+// POBIERANIE LOKALI W TYCHACH (OVERPASS + ZAPASOWY NOMINATIM)
 // ============================================================================
 async function loadAllData(forceOsmRefresh) {
-  updateStatus("Wczytywanie...");
+  updateStatus(`${APP_VERSION} • Wczytywanie...`);
 
   try {
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEYS.USER_DATA) || "{}");
@@ -258,7 +303,7 @@ async function loadAllData(forceOsmRefresh) {
   renderAll();
 
   if (osmBars.length === 0 || forceOsmRefresh) {
-    updateStatus("Pobieranie barów w Tychach...");
+    updateStatus(`${APP_VERSION} • Pobieranie lokali z mapy Tychów...`);
     await fetchTychyBarsFromOSM();
     renderAll();
   }
@@ -275,35 +320,40 @@ function refreshHeaderStats() {
   const allCount = getAllBars().length;
   const ratedCount = Object.keys(userData.ratings).length;
   if (allCount === 0 && osmLoadError) {
-    updateStatus("⚠️ Błąd pobierania mapy – kliknij 🔄");
+    updateStatus(`${APP_VERSION} • ⚠️ Błąd sieci OSM – kliknij 🔄`);
     return;
   }
-  updateStatus(`Oceniono: ${ratedCount} / ${allCount} lokali`);
+  updateStatus(`${APP_VERSION} • Oceniono: ${ratedCount} / ${allCount} lokali`);
 }
 
 async function fetchTychyBarsFromOSM() {
-  // Pobieranie pubów, barów, ogródków piwnych, klubów i browarów w granicach Tychów
-  const compactQuery = [
+  osmLoadError = "";
+
+  // Szybkie zapytanie indeksowe bez wyrażeń regularnych – granice całych Tychów
+  const fastQuery = [
     "[out:json][timeout:25];(",
-    'nwr["amenity"~"^(bar|pub|biergarten|nightclub)$"](50.080,18.930,50.168,19.060);',
+    'nwr["amenity"="pub"](50.080,18.930,50.168,19.060);',
+    'nwr["amenity"="bar"](50.080,18.930,50.168,19.060);',
+    'nwr["amenity"="biergarten"](50.080,18.930,50.168,19.060);',
+    'nwr["amenity"="nightclub"](50.080,18.930,50.168,19.060);',
     'nwr["craft"="brewery"](50.080,18.930,50.168,19.060);',
-    'nwr["amenity"~"^(restaurant|cafe)$"]["microbrewery"="yes"](50.080,18.930,50.168,19.060);',
-    'nwr["amenity"~"^(restaurant|cafe)$"]["drink:beer"="yes"](50.080,18.930,50.168,19.060);',
+    'nwr["microbrewery"="yes"](50.080,18.930,50.168,19.060);',
+    'nwr["amenity"="restaurant"](50.080,18.930,50.168,19.060);',
     ");out center;"
   ].join("");
 
   const endpoints = [
+    "https://overpass.private.coffee/api/interpreter",
     "https://overpass-api.de/api/interpreter",
-    "https://lz4.overpass-api.de/api/interpreter",
-    "https://overpass.private.coffee/api/interpreter"
+    "https://lz4.overpass-api.de/api/interpreter"
   ];
 
   for (const url of endpoints) {
     try {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 20000);
+      const timer = setTimeout(() => controller.abort(), 18000);
 
-      const res = await fetch(`${url}?data=${encodeURIComponent(compactQuery)}`, {
+      const res = await fetch(`${url}?data=${encodeURIComponent(fastQuery)}`, {
         method: "GET",
         signal: controller.signal
       });
@@ -311,55 +361,129 @@ async function fetchTychyBarsFromOSM() {
 
       if (!res.ok) continue;
       const data = await res.json();
+      if (!data || !Array.isArray(data.elements) || data.elements.length === 0) continue;
 
-      const parsed = [];
-      const seen = new Set();
+      const parsed = parseOverpassElements(data.elements);
+      if (parsed.length > 0) {
+        osmBars = parsed;
+        localStorage.setItem(STORAGE_KEYS.OSM_CACHE, JSON.stringify(parsed));
+        return;
+      }
+    } catch (err) {
+      osmLoadError = String(err && err.message ? err.message : "Błąd połączenia");
+    }
+  }
 
-      for (const el of data.elements || []) {
-        if (!el.tags) continue;
-        const lat = el.lat || (el.center && el.center.lat);
-        const lng = el.lon || (el.center && el.center.lon);
-        if (!lat || !lng) continue;
+  // Zapasowe źródło: Nominatim OpenStreetMap (gdy wszystkie serwery Overpass są niedostępne)
+  const fallbackList = await fetchFallbackFromNominatim();
+  if (fallbackList.length > 0) {
+    osmBars = fallbackList;
+    osmLoadError = "";
+    localStorage.setItem(STORAGE_KEYS.OSM_CACHE, JSON.stringify(fallbackList));
+    return;
+  }
 
-        const street = [el.tags["addr:street"], el.tags["addr:housenumber"]]
-          .filter(Boolean)
-          .join(" ");
+  if (osmBars.length === 0 && !osmLoadError) {
+    osmLoadError = "Brak odpowiedzi z serwerów mapy";
+  }
+}
 
-        const fallbackType = el.tags.amenity === "pub"
-          ? "Pub"
-          : el.tags.amenity === "biergarten"
-            ? "Ogródek piwny"
-            : "Bar";
+function parseOverpassElements(elements) {
+  const parsed = [];
+  const seen = new Set();
 
-        const name = el.tags.name || el.tags.brand || (street ? `${fallbackType} (${street})` : null);
-        if (!name) continue;
+  for (const el of elements) {
+    if (!el.tags) continue;
+    const lat = Number(el.lat ?? (el.center && el.center.lat));
+    const lng = Number(el.lon ?? (el.center && el.center.lon));
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
 
+    const amenity = el.tags.amenity || "";
+    const isBarType =
+      amenity === "pub" ||
+      amenity === "bar" ||
+      amenity === "biergarten" ||
+      amenity === "nightclub" ||
+      el.tags.craft === "brewery" ||
+      el.tags.microbrewery === "yes" ||
+      el.tags["drink:beer"] === "yes";
+
+    const street = [el.tags["addr:street"], el.tags["addr:housenumber"]]
+      .filter(Boolean)
+      .join(" ");
+
+    const typeLabel = amenity === "pub"
+      ? "Pub"
+      : amenity === "biergarten"
+        ? "Ogródek piwny"
+        : isBarType
+          ? "Bar"
+          : "Restauracja";
+
+    const rawName = el.tags.name || el.tags.brand || el.tags.operator;
+    const name = rawName || (isBarType ? `${typeLabel} (${street || "Tychy"})` : null);
+    if (!name) continue;
+
+    const key = `${name.toLowerCase()}_${lat.toFixed(3)}_${lng.toFixed(3)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    parsed.push({
+      id: `osm_${el.type}_${el.id}`,
+      name,
+      address: street || "Tychy",
+      lat,
+      lng,
+      venueType: isBarType ? "bar" : "gastro",
+      isCustom: false
+    });
+  }
+
+  return parsed;
+}
+
+async function fetchFallbackFromNominatim() {
+  const queries = ["pub Tychy", "bar Tychy", "browar Tychy", "piwiarnia Tychy", "restauracja Tychy"];
+  const parsed = [];
+  const seen = new Set();
+
+  for (const q of queries) {
+    try {
+      const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&q=${encodeURIComponent(q)}&bounded=1&viewbox=18.92,50.17,19.07,50.08&limit=50&addressdetails=1`;
+      const res = await fetch(url);
+      if (!res.ok) continue;
+      const items = await res.json();
+
+      for (const item of items || []) {
+        const lat = Number(item.lat);
+        const lng = Number(item.lon);
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+
+        const name = item.name || (item.display_name ? item.display_name.split(",")[0] : "Lokal");
         const key = `${name.toLowerCase()}_${lat.toFixed(3)}_${lng.toFixed(3)}`;
         if (seen.has(key)) continue;
         seen.add(key);
 
+        const addr = item.address || {};
+        const street = [addr.road || addr.pedestrian, addr.house_number].filter(Boolean).join(" ");
+        const isGastro = q.startsWith("restauracja");
+
         parsed.push({
-          id: `osm_${el.type}_${el.id}`,
+          id: `nom_${item.osm_type || "n"}_${item.osm_id}`,
           name,
           address: street || "Tychy",
           lat,
           lng,
+          venueType: isGastro ? "gastro" : "bar",
           isCustom: false
         });
       }
-
-      if (parsed.length > 0) {
-        osmBars = parsed;
-        osmLoadError = false;
-        localStorage.setItem(STORAGE_KEYS.OSM_CACHE, JSON.stringify(parsed));
-        return;
-      }
     } catch (_) {
-      // Przejdź do kolejnego serwera zapasowego Overpass
+      // Przejdź do kolejnego hasła
     }
   }
 
-  osmLoadError = osmBars.length === 0;
+  return parsed;
 }
 
 // ============================================================================
@@ -406,7 +530,7 @@ function importBackupJson(e) {
 }
 
 // ============================================================================
-// PRZELICZANIE OCEN I RENDEROWANIE
+// FILTROWANIE, ZNACZNIKI MAPY I LISTA
 // ============================================================================
 function getAllBars() {
   const merged = [...osmBars, ...Object.values(userData.customBars)];
@@ -415,6 +539,24 @@ function getAllBars() {
     const isWish = Boolean(userData.wishlist[bar.id]);
     const overall = computeSingleOverall(myRating);
     return { ...bar, myRating, isWish, overall };
+  });
+}
+
+function getFilteredBars() {
+  const query = document.getElementById("search-input").value.trim().toLowerCase();
+  const filterVal = document.getElementById("filter-select").value;
+
+  return getAllBars().filter((b) => {
+    if (query && !b.name.toLowerCase().includes(query) && !b.address.toLowerCase().includes(query)) {
+      return false;
+    }
+    if (filterVal === "bars_only" && b.venueType === "gastro" && !b.myRating && !b.isWish) {
+      return false;
+    }
+    if (filterVal === "rated" && !b.myRating) return false;
+    if (filterVal === "wishlist" && !b.isWish) return false;
+    if (filterVal === "unrated" && b.myRating) return false;
+    return true;
   });
 }
 
@@ -436,15 +578,16 @@ function renderAll() {
 
 function renderMarkers() {
   markersLayer.clearLayers();
-  const bars = getAllBars();
+  const bars = getFilteredBars();
 
   bars.forEach((bar) => {
+    const emoji = bar.venueType === "gastro" ? "🍻" : "🍺";
     let pinClass = "map-pin";
-    let label = "🍺 ?";
+    let label = `${emoji} ?`;
 
     if (bar.myRating) {
       pinClass += bar.overall >= 4.0 ? " rated-high" : " rated-mid";
-      label = `🍺 ${bar.overall.toFixed(1)}`;
+      label = `${emoji} ${bar.overall.toFixed(1)}`;
     } else if (bar.isWish) {
       pinClass += " wish-pin";
       label = "📌 Cel";
@@ -465,23 +608,18 @@ function renderMarkers() {
 }
 
 function renderBarList() {
-  const query = document.getElementById("search-input").value.trim().toLowerCase();
-  const filterVal = document.getElementById("filter-select").value;
   const sortVal = document.getElementById("sort-select").value;
-
-  const bars = getAllBars().filter((b) => {
-    if (query && !b.name.toLowerCase().includes(query) && !b.address.toLowerCase().includes(query)) {
-      return false;
-    }
-    if (filterVal === "rated" && !b.myRating) return false;
-    if (filterVal === "wishlist" && !b.isWish) return false;
-    if (filterVal === "unrated" && b.myRating) return false;
-    return true;
-  });
+  const bars = getFilteredBars();
 
   bars.sort((a, b) => {
     if (sortVal === "name") return a.name.localeCompare(b.name, "pl");
-    if (sortVal === "overall") return b.overall - a.overall || Number(b.isWish) - Number(a.isWish);
+    if (sortVal === "overall") {
+      return (
+        b.overall - a.overall ||
+        Number(b.isWish) - Number(a.isWish) ||
+        Number(a.venueType === "gastro") - Number(b.venueType === "gastro")
+      );
+    }
     const valA = a.myRating ? Number(a.myRating[sortVal] || 0) : 0;
     const valB = b.myRating ? Number(b.myRating[sortVal] || 0) : 0;
     return valB - valA || b.overall - a.overall;
@@ -490,7 +628,7 @@ function renderBarList() {
   const listEl = document.getElementById("bar-list");
   if (bars.length === 0) {
     if (osmLoadError && getAllBars().length === 0) {
-      listEl.innerHTML = `<p class="muted" style="padding:12px;">Serwer OpenStreetMap jest chwilowo przeciążony. Kliknij przycisk <strong>🔄</strong> na górnym pasku, aby ponowić pobieranie, lub dodaj lokal ręcznie przyciskiem <strong>➕ Dodaj bar</strong>.</p>`;
+      listEl.innerHTML = `<p class="muted" style="padding:12px;">Nie udało się pobrać bazy OpenStreetMap (${escapeHtml(osmLoadError)}). Sprawdź, czy wtyczka typu AdBlock nie blokuje zapytań zewnętrznych, i kliknij <strong>🔄</strong> u góry.</p>`;
       return;
     }
     listEl.innerHTML = `<p class="muted" style="padding:12px;">Brak lokali spełniających wybrane filtry.</p>`;
@@ -509,6 +647,7 @@ function renderBarList() {
       badgeText = "📌 Cel";
     }
 
+    const typeTag = bar.venueType === "gastro" ? "Gastro" : "Bar/Pub";
     const priceInfo = bar.myRating && bar.myRating.beerPrice
       ? ` • 🍺 ${escapeHtml(bar.myRating.beerPrice)} zł`
       : "";
@@ -518,7 +657,7 @@ function renderBarList() {
         <div>
           <h3>${escapeHtml(bar.name)}</h3>
           <div class="bar-meta">
-            ${escapeHtml(bar.address)}${priceInfo}
+            ${typeTag} • ${escapeHtml(bar.address)}${priceInfo}
           </div>
         </div>
         <div class="${badgeClass}">${badgeText}</div>
