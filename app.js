@@ -2,10 +2,8 @@
 // KONFIGURACJA PRYWATNA
 // ============================================================================
 const CONFIG = {
-  // Opcja 1 (szybki start): Wpisz swój kod wprost.
-  // Opcja 2 (publiczny GitHub): Wygeneruj skrót przyciskiem 🔑 w aplikacji,
-  // wklej go do ACCESS_CODE_SHA256, a ACCESS_CODE ustaw na "".
-  ACCESS_CODE: "PIWO",
+  // Wpisz swój kod dostępu w cudzysłowie (lub użyj skrótu SHA-256 poniżej):
+  ACCESS_CODE: "TYCHY1",
   ACCESS_CODE_SHA256: "",
 
   // Środek mapy – Tychy
@@ -23,7 +21,7 @@ const CATEGORIES = [
 
 const STORAGE_KEYS = {
   SESSION: "tychy_solo_unlocked",
-  OSM_CACHE: "tychy_solo_osm_v1",
+  OSM_CACHE: "tychy_solo_osm_v2",
   USER_DATA: "tychy_solo_userdata_v1"
 };
 
@@ -34,10 +32,11 @@ let map;
 let markersLayer;
 let isUnlocked = false;
 let osmBars = [];
+let osmLoadError = false;
 let userData = {
-  customBars: {}, // { barId: { id, name, address, lat, lng, isCustom: true } }
-  ratings: {},    // { barId: { cena, piwo, jedzenie, lokalizacja, klimat, beerPrice, note, updatedAt } }
-  wishlist: {}    // { barId: true }
+  customBars: {},
+  ratings: {},
+  wishlist: {}
 };
 let selectedBarId = null;
 let isAddingBarMode = false;
@@ -115,7 +114,7 @@ function bindEvents() {
     out.classList.remove("hidden");
 
     if (!window.crypto || !window.crypto.subtle) {
-      out.value = "Otwórz stronę przez HTTPS (np. na GitHub Pages) lub localhost, aby wygenerować skrót SHA-256.";
+      out.value = "Otwórz stronę przez HTTPS (np. na GitHub Pages), aby wygenerować skrót SHA-256.";
       return;
     }
 
@@ -203,6 +202,9 @@ function restoreSession() {
 function unlockApp() {
   isUnlocked = true;
   document.getElementById("login-modal").classList.add("hidden");
+  if (map) {
+    setTimeout(() => map.invalidateSize(), 150);
+  }
 }
 
 async function verifyAccessCode(input) {
@@ -233,7 +235,6 @@ function toggleAddMode(active) {
 async function loadAllData(forceOsmRefresh) {
   updateStatus("Wczytywanie...");
 
-  // Wczytaj prywatne dane użytkownika z przeglądarki
   try {
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEYS.USER_DATA) || "{}");
     userData = {
@@ -245,7 +246,6 @@ async function loadAllData(forceOsmRefresh) {
     userData = { customBars: {}, ratings: {}, wishlist: {} };
   }
 
-  // Wczytaj zapisaną listę barów OSM z cache
   const cachedOsm = localStorage.getItem(STORAGE_KEYS.OSM_CACHE);
   if (cachedOsm && !forceOsmRefresh) {
     try {
@@ -274,34 +274,37 @@ function persistUserData() {
 function refreshHeaderStats() {
   const allCount = getAllBars().length;
   const ratedCount = Object.keys(userData.ratings).length;
+  if (allCount === 0 && osmLoadError) {
+    updateStatus("⚠️ Błąd pobierania mapy – kliknij 🔄");
+    return;
+  }
   updateStatus(`Oceniono: ${ratedCount} / ${allCount} lokali`);
 }
 
 async function fetchTychyBarsFromOSM() {
-  const query = `
-    [out:json][timeout:20];
-    (
-      node["amenity"~"^(bar|pub|biergarten)$"](50.080,18.930,50.168,19.060);
-      way["amenity"~"^(bar|pub|biergarten)$"](50.080,18.930,50.168,19.060);
-      node["craft"="brewery"](50.080,18.930,50.168,19.060);
-      way["craft"="brewery"](50.080,18.930,50.168,19.060);
-    );
-    out center;
-  `;
+  // Pobieranie pubów, barów, ogródków piwnych, klubów i browarów w granicach Tychów
+  const compactQuery = [
+    "[out:json][timeout:25];(",
+    'nwr["amenity"~"^(bar|pub|biergarten|nightclub)$"](50.080,18.930,50.168,19.060);',
+    'nwr["craft"="brewery"](50.080,18.930,50.168,19.060);',
+    'nwr["amenity"~"^(restaurant|cafe)$"]["microbrewery"="yes"](50.080,18.930,50.168,19.060);',
+    'nwr["amenity"~"^(restaurant|cafe)$"]["drink:beer"="yes"](50.080,18.930,50.168,19.060);',
+    ");out center;"
+  ].join("");
 
   const endpoints = [
     "https://overpass-api.de/api/interpreter",
-    "https://overpass.kumi.systems/api/interpreter"
+    "https://lz4.overpass-api.de/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter"
   ];
 
   for (const url of endpoints) {
     try {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 12000);
+      const timer = setTimeout(() => controller.abort(), 20000);
 
-      const res = await fetch(url, {
-        method: "POST",
-        body: "data=" + encodeURIComponent(query),
+      const res = await fetch(`${url}?data=${encodeURIComponent(compactQuery)}`, {
+        method: "GET",
         signal: controller.signal
       });
       clearTimeout(timer);
@@ -313,22 +316,31 @@ async function fetchTychyBarsFromOSM() {
       const seen = new Set();
 
       for (const el of data.elements || []) {
-        if (!el.tags || !el.tags.name) continue;
+        if (!el.tags) continue;
         const lat = el.lat || (el.center && el.center.lat);
         const lng = el.lon || (el.center && el.center.lon);
         if (!lat || !lng) continue;
-
-        const key = `${el.tags.name.toLowerCase()}_${lat.toFixed(3)}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
 
         const street = [el.tags["addr:street"], el.tags["addr:housenumber"]]
           .filter(Boolean)
           .join(" ");
 
+        const fallbackType = el.tags.amenity === "pub"
+          ? "Pub"
+          : el.tags.amenity === "biergarten"
+            ? "Ogródek piwny"
+            : "Bar";
+
+        const name = el.tags.name || el.tags.brand || (street ? `${fallbackType} (${street})` : null);
+        if (!name) continue;
+
+        const key = `${name.toLowerCase()}_${lat.toFixed(3)}_${lng.toFixed(3)}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+
         parsed.push({
           id: `osm_${el.type}_${el.id}`,
-          name: el.tags.name,
+          name,
           address: street || "Tychy",
           lat,
           lng,
@@ -338,13 +350,16 @@ async function fetchTychyBarsFromOSM() {
 
       if (parsed.length > 0) {
         osmBars = parsed;
+        osmLoadError = false;
         localStorage.setItem(STORAGE_KEYS.OSM_CACHE, JSON.stringify(parsed));
         return;
       }
     } catch (_) {
-      // Przejdź do zapasowego serwera Overpass
+      // Przejdź do kolejnego serwera zapasowego Overpass
     }
   }
+
+  osmLoadError = osmBars.length === 0;
 }
 
 // ============================================================================
@@ -474,6 +489,10 @@ function renderBarList() {
 
   const listEl = document.getElementById("bar-list");
   if (bars.length === 0) {
+    if (osmLoadError && getAllBars().length === 0) {
+      listEl.innerHTML = `<p class="muted" style="padding:12px;">Serwer OpenStreetMap jest chwilowo przeciążony. Kliknij przycisk <strong>🔄</strong> na górnym pasku, aby ponowić pobieranie, lub dodaj lokal ręcznie przyciskiem <strong>➕ Dodaj bar</strong>.</p>`;
+      return;
+    }
     listEl.innerHTML = `<p class="muted" style="padding:12px;">Brak lokali spełniających wybrane filtry.</p>`;
     return;
   }
@@ -676,7 +695,7 @@ function openBarDetail(barId, flyToMarker = false) {
     });
 
     userData.ratings[bar.id] = payload;
-    delete userData.wishlist[bar.id]; // Po ocenieniu automatycznie zdejmij z listy „Chcę odwiedzić”
+    delete userData.wishlist[bar.id];
     persistUserData();
     renderAll();
   });
