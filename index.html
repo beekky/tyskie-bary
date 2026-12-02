@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Tyskie Bary – Mapa Ekipy</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  <link rel="stylesheet" href="style.css?v=5" />
+  <link rel="stylesheet" href="style.css?v=8" />
 </head>
 <body>
   <!-- Ekran logowania i tworzenia nowej mapy ekipy -->
@@ -15,11 +15,11 @@
       <h1>Tyskie Bary</h1>
       <p class="muted">Wspólna mapa pubów, ocen i ustawek w Tychach.</p>
 
-      <!-- Konfiguracja adresu bazy (widoczna tylko jeśli nie wpisano URL w app.js) -->
+      <!-- Konfiguracja adresu bazy (widoczna tylko gdy brak FIREBASE_DB_URL w app.js) -->
       <div id="db-setup-box" class="setup-alert hidden">
         <strong>⚙️ Podłącz darmową bazę Firebase</strong>
         <p class="muted small-text">
-          Wklej adres <code>https://...firebasedatabase.app</code> (lub wpisz go na stałe w pliku <code>app.js</code>).
+          Wklej adres <code>https://...firebasedatabase.app</code> (najlepiej wpisz go też na stałe w 5. linijce pliku <code>app.js</code> na GitHubie).
         </p>
         <input type="url" id="db-url-input" placeholder="https://twoja-baza.europe-west1.firebasedatabase.app" />
         <div class="setup-actions">
@@ -36,20 +36,25 @@
 
       <!-- Formularz logowania -->
       <form id="login-form">
-        <div id="room-field-wrap">
-          <label>Hasło wspólne ekipy</label>
-          <input type="text" id="login-room-input" placeholder="np. TYCHY2026" autocomplete="off" />
-        </div>
         <div id="invite-room-info" class="invite-pill hidden">
-          <span>✅ Pokój ekipy wczytany z linku zaproszenia</span>
-          <button type="button" id="change-room-btn" class="btn-link">Zmień</button>
+          <span id="invite-status-label">✅ Zaproszenie ekipy aktywne</span>
+          <button type="button" id="change-room-btn" class="btn-link">Inny pokój</button>
         </div>
 
         <label>Twój indywidualny kod dostępu</label>
-        <input type="password" id="login-code-input" placeholder="np. MAREK77" autocomplete="off" required />
+        <input type="text" id="login-code-input" placeholder="np. MAREK77" autocomplete="off" required />
+
+        <div id="room-field-wrap" class="hidden">
+          <label>Hasło wspólne ekipy (opcjonalnie)</label>
+          <input type="text" id="login-room-input" placeholder="Zostaw puste dla domyślnej ekipy" autocomplete="off" />
+        </div>
+
+        <div style="text-align:right;">
+          <button type="button" id="toggle-room-field-btn" class="btn-link">Wpisz ręcznie hasło pokoju</button>
+        </div>
 
         <div id="login-error" class="error-msg hidden"></div>
-        <button type="submit" class="btn-primary full-width">Wejdź do mapy</button>
+        <button type="submit" id="login-submit-btn" class="btn-primary full-width">Wejdź do mapy</button>
       </form>
 
       <!-- Formularz pierwszego utworzenia pokoju przez Admina -->
@@ -61,7 +66,7 @@
         <input type="text" id="create-admin-name" placeholder="np. Michał" autocomplete="off" required />
 
         <label>Twój prywatny kod Admina</label>
-        <input type="password" id="create-admin-code" placeholder="np. SZEF123" autocomplete="off" required />
+        <input type="text" id="create-admin-code" placeholder="np. SZEF123" autocomplete="off" required />
 
         <div id="create-error" class="error-msg hidden"></div>
         <button type="submit" class="btn-primary full-width">Utwórz mapę i załaduj bary</button>
@@ -151,7 +156,6 @@
   <!-- Główny układ: panel boczny + mapa -->
   <main id="main-layout" class="layout">
     <aside class="sidebar">
-      <!-- Zakładki nawigacji -->
       <nav class="nav-tabs">
         <button class="nav-tab active" data-tab="bars">🍺 Bary</button>
         <button class="nav-tab" data-tab="meetup">
@@ -168,7 +172,7 @@
             <input type="search" id="search-input" placeholder="Szukaj pubu lub ulicy w Tychach..." />
             <div class="filter-row">
               <select id="filter-select">
-                <option value="all">Wszystkie bary</option>
+                <option value="all">Wszystkie lokale</option>
                 <option value="rated">⭐ Ocenione przez ekipę</option>
                 <option value="wishlist">📌 Chcemy przetestować</option>
                 <option value="unrated">🆕 Jeszcze bez ocen</option>
@@ -217,6 +221,6 @@
   </main>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <script src="app.js?v=7"></script>
+  <script src="app.js?v=8"></script>
 </body>
 </html>
