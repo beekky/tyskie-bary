@@ -2,12 +2,15 @@
 // KONFIGURACJA (WKLEJ TUTAJ SWÓJ ADRES DARMOWEJ BAZY FIREBASE SPARK)
 // ============================================================================
 const CONFIG = {
-  // Wklej swój adres URL z Firebase Realtime Database (bez ukośnika na końcu):
+  // Wklej tutaj na stałe swój adres URL z Firebase Realtime Database (bez ukośnika na końcu),
+  // np. "https://tyskie-bary-default-rtdb.europe-west1.firebasedatabase.app"
   FIREBASE_DB_URL: "https://tyskie-bary-default-rtdb.europe-west1.firebasedatabase.app",
 
   TYCHY_CENTER: [50.1235, 18.9885],
   DEFAULT_ZOOM: 13
 };
+
+const DEFAULT_HUB_KEY = "_default_hub";
 
 // 6 kategorii oceniania (Drinki oraz Jedzenie są opcjonalne – wartość 0 nie obniża średniej)
 const CATEGORIES = [
@@ -85,7 +88,6 @@ const STARTER_TYCHY_BARS = {
   }
 };
 
-// Wykrywanie fast-foodów, barów mlecznych i kawiarni, aby łatwo je odznaczyć jednym kliknięciem
 const DAYTIME_OR_FASTFOOD_RE =
   /\b(mleczn\w*|stołówk\w*|stolowk\w*|obiad\w*\s+domow\w*|cukierni\w*|piekarni\w*|lodziarni\w*|kawiarni\w*|herbaciarni\w*|mcdonald\w*|kfc|burger\s+king|subway|max\s+premium|starbucks|costa\s+coffee|żabka|zabka|apteka|sklep|hotel\b)\b/i;
 
@@ -96,16 +98,49 @@ const AVATARS = ["🍺", "🍻", "🥃", "🍹", "🥨", "🎯", "🎸", "🔥",
 
 const STORAGE_KEYS = {
   DB_URL: "tychy_crew_db_url",
+  LAST_ROOM: "tychy_crew_last_room_id",
   SESSION: "tychy_crew_session_v5",
   LOCAL_ROOMS: "tychy_crew_local_rooms_v5"
 };
+
+// Bezpieczna pamięć (działa również w przeglądarkach wewnątrz Messengera/Instagrama i w trybie prywatnym)
+const memoryFallbackStorage = {};
+
+function safeStorageGet(key) {
+  try {
+    const val = localStorage.getItem(key);
+    return val !== null ? val : (memoryFallbackStorage[key] ?? null);
+  } catch (_) {
+    return memoryFallbackStorage[key] ?? null;
+  }
+}
+
+function safeStorageSet(key, value) {
+  memoryFallbackStorage[key] = String(value);
+  try {
+    localStorage.setItem(key, String(value));
+  } catch (_) {
+    // Kontynuuj z pamięcią podręczną sesji
+  }
+}
+
+function safeStorageRemove(key) {
+  delete memoryFallbackStorage[key];
+  try {
+    localStorage.removeItem(key);
+  } catch (_) {
+    // Ignoruj
+  }
+}
 
 // ============================================================================
 // STAN APLIKACJI
 // ============================================================================
 let map;
 let markersLayer;
+let runtimeDbUrl = "";
 let activeRoomId = "";
+let pendingInviteCode = "";
 let currentUser = null;
 let roomData = {
   meta: {},
@@ -125,12 +160,16 @@ let movingBarId = null;
 let syncIntervalId = null;
 let googleImportCandidates = [];
 
+// Ochrona przed nadpisywaniem świeżo zapisanych zmian przez starsze zapytania w tle
+let mutationVersion = 0;
+let crewShellRenderedForKey = "";
+
 // ============================================================================
 // INICJALIZACJA
 // ============================================================================
 document.addEventListener("DOMContentLoaded", async () => {
   injectExtraStyles();
-  parseUrlHashParams();
+  parseInviteParamsFromUrl();
   initMap();
   injectSingleBarGooglePaste();
   buildGoogleImportModal();
@@ -138,7 +177,24 @@ document.addEventListener("DOMContentLoaded", async () => {
   renderTagFilterChips();
   bindEvents();
   checkDbSetupUI();
-  await tryRestoreSession();
+
+  // Jeśli w linku zaproszenia jest kod użytkownika (?code=...), zaloguj go od razu!
+  if (pendingInviteCode) {
+    document.getElementById("login-code-input").value = pendingInviteCode;
+    await executeCodeLogin(pendingInviteCode, true);
+  } else {
+    await tryRestoreSession();
+  }
+});
+
+// Obsługa wklejenia linku z #hash do już otwartej karty
+window.addEventListener("hashchange", async () => {
+  parseInviteParamsFromUrl();
+  checkDbSetupUI();
+  if (pendingInviteCode) {
+    document.getElementById("login-code-input").value = pendingInviteCode;
+    await executeCodeLogin(pendingInviteCode, true);
+  }
 });
 
 function injectExtraStyles() {
@@ -198,37 +254,70 @@ function injectExtraStyles() {
       gap: 6px;
       font-size: 0.83rem;
     }
+    .success-toast {
+      color: #34d399;
+      font-size: 0.82rem;
+      font-weight: 600;
+    }
   `;
   document.head.appendChild(style);
 }
 
-function parseUrlHashParams() {
-  if (!location.hash || location.hash.length < 2) return;
-  const params = new URLSearchParams(location.hash.slice(1));
-  const invitedRoom = params.get("room");
-  const invitedDb = params.get("db");
+// Odczytuje parametry zaproszenia zarówno z ?query (odporne na Messenger/WhatsApp), jak i ze starego #hash
+function parseInviteParamsFromUrl() {
+  const searchParams = new URLSearchParams(window.location.search || "");
+  const hashRaw = window.location.hash && window.location.hash.length > 1
+    ? window.location.hash.slice(1).replace(/^\?/, "")
+    : "";
+  const hashParams = new URLSearchParams(hashRaw);
 
-  if (invitedDb && invitedDb.startsWith("https://")) {
-    localStorage.setItem(STORAGE_KEYS.DB_URL, invitedDb);
+  const invitedDb = (searchParams.get("db") || hashParams.get("db") || "").trim();
+  const invitedRoom = (searchParams.get("room") || hashParams.get("room") || "").trim();
+  const invitedCode = (searchParams.get("code") || hashParams.get("code") || "").trim();
+
+  if (invitedDb && /^https:\/\//i.test(invitedDb)) {
+    runtimeDbUrl = invitedDb.replace(/\/+$/, "");
+    safeStorageSet(STORAGE_KEYS.DB_URL, runtimeDbUrl);
   }
+
   if (invitedRoom && /^[a-f0-9]{64}$/i.test(invitedRoom)) {
     activeRoomId = invitedRoom.toLowerCase();
-    document.getElementById("room-field-wrap").classList.add("hidden");
-    document.getElementById("invite-room-info").classList.remove("hidden");
+    safeStorageSet(STORAGE_KEYS.LAST_ROOM, activeRoomId);
+    const pill = document.getElementById("invite-room-info");
+    const roomWrap = document.getElementById("room-field-wrap");
+    if (pill) pill.classList.remove("hidden");
+    if (roomWrap) roomWrap.classList.add("hidden");
+  } else {
+    const rememberedRoom = safeStorageGet(STORAGE_KEYS.LAST_ROOM);
+    if (rememberedRoom && /^[a-f0-9]{64}$/i.test(rememberedRoom)) {
+      activeRoomId = rememberedRoom.toLowerCase();
+    }
+  }
+
+  if (invitedCode) {
+    pendingInviteCode = cleanUserCode(invitedCode);
   }
 }
 
+function cleanUserCode(raw) {
+  return String(raw || "")
+    .replace(/[\u200B-\u200D\uFEFF\u00A0]/g, " ")
+    .trim()
+    .toUpperCase();
+}
+
 function getEffectiveDbUrl() {
-  const raw = (CONFIG.FIREBASE_DB_URL || localStorage.getItem(STORAGE_KEYS.DB_URL) || "").trim();
+  const raw = (CONFIG.FIREBASE_DB_URL || runtimeDbUrl || safeStorageGet(STORAGE_KEYS.DB_URL) || "").trim();
   return raw.replace(/\/+$/, "");
 }
 
 function isCloudMode() {
-  return getEffectiveDbUrl().startsWith("https://");
+  return /^https:\/\//i.test(getEffectiveDbUrl());
 }
 
 function checkDbSetupUI() {
   const setupBox = document.getElementById("db-setup-box");
+  if (!setupBox) return;
   const isLocalDemo = sessionStorage.getItem("tychy_demo_offline") === "1";
   if (!isCloudMode() && !isLocalDemo) {
     setupBox.classList.remove("hidden");
@@ -237,8 +326,341 @@ function checkDbSetupUI() {
   }
 }
 
+async function copyTextSafe(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (_) {
+    // Przejdź do metody awaryjnej
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.cssText = "position:fixed; left:-9999px; top:0;";
+  document.body.appendChild(ta);
+  ta.focus();
+  ta.select();
+  try {
+    document.execCommand("copy");
+  } catch (_) {
+    // Ignoruj
+  }
+  ta.remove();
+  return true;
+}
+
 // ============================================================================
-// MAGICZNY IMPORT PROSTO Z GOOGLE MAPS (CTRL+C -> CTRL+V / ZBIERACZ / KML)
+// KOMUNIKACJA Z BAZĄ (BEZ CACHE PRZEGLĄDARKI + WSKAŹNIK DOMYŚLNEGO POKOJU)
+// ============================================================================
+function normalizeRoomPayload(data) {
+  if (!data || typeof data !== "object") return null;
+  const usersObj = {};
+  Object.entries(data.users || {}).forEach(([k, val]) => {
+    if (val && typeof val === "object") {
+      usersObj[k] = { ...val, id: val.id || k };
+    }
+  });
+  return {
+    meta: data.meta || {},
+    users: usersObj,
+    bars: data.bars || {},
+    ratings: data.ratings || {},
+    wishlist: data.wishlist || {},
+    meetup: data.meetup || null
+  };
+}
+
+async function dbReadRoom(roomId) {
+  if (!roomId) return null;
+
+  if (isCloudMode()) {
+    // Parametr _t oraz cache: "no-store" gwarantują świeży odczyt dodanych użytkowników z Firebase
+    const url = `${getEffectiveDbUrl()}/rooms/${roomId}.json?_t=${Date.now()}`;
+    const res = await fetch(url, {
+      method: "GET",
+      cache: "no-store"
+    });
+    if (!res.ok) throw new Error(`Błąd bazy (${res.status}) – sprawdź Reguły Firebase`);
+    const raw = await res.json();
+    if (roomId === DEFAULT_HUB_KEY) return raw;
+    return normalizeRoomPayload(raw);
+  }
+
+  const allLocal = JSON.parse(safeStorageGet(STORAGE_KEYS.LOCAL_ROOMS) || "{}");
+  if (roomId === DEFAULT_HUB_KEY) return allLocal[DEFAULT_HUB_KEY] || null;
+  return normalizeRoomPayload(allLocal[roomId] || null);
+}
+
+async function dbWritePath(roomId, subPath, method, payload) {
+  mutationVersion++;
+
+  if (isCloudMode()) {
+    const cleanSub = subPath.replace(/^\/+/, "");
+    const url = `${getEffectiveDbUrl()}/rooms/${roomId}${cleanSub ? "/" + cleanSub : ""}.json`;
+    const opts = {
+      method,
+      cache: "no-store",
+      headers: { "Content-Type": "application/json" }
+    };
+    if (method !== "DELETE") opts.body = JSON.stringify(payload);
+    const res = await fetch(url, opts);
+    if (!res.ok) throw new Error(`Błąd zapisu (${res.status})`);
+    return;
+  }
+
+  const allLocal = JSON.parse(safeStorageGet(STORAGE_KEYS.LOCAL_ROOMS) || "{}");
+  if (!allLocal[roomId]) allLocal[roomId] = {};
+  const parts = subPath.replace(/^\/+/, "").split("/").filter(Boolean);
+
+  if (parts.length === 0) {
+    allLocal[roomId] = payload;
+  } else {
+    let ref = allLocal[roomId];
+    for (let i = 0; i < parts.length - 1; i++) {
+      if (!ref[parts[i]] || typeof ref[parts[i]] !== "object") ref[parts[i]] = {};
+      ref = ref[parts[i]];
+    }
+    const last = parts[parts.length - 1];
+    if (method === "DELETE") {
+      delete ref[last];
+    } else if (method === "PATCH" && typeof payload === "object") {
+      ref[last] = { ...(ref[last] || {}), ...payload };
+    } else {
+      ref[last] = payload;
+    }
+  }
+  safeStorageSet(STORAGE_KEYS.LOCAL_ROOMS, JSON.stringify(allLocal));
+}
+
+// Zapisuje wskaźnik domyślnego pokoju pod /rooms/_default_hub, dzięki czemu znajomi logują się samym kodem nawet bez ?room= w adresie
+async function registerDefaultHubRoom(roomId) {
+  if (!roomId || roomId === DEFAULT_HUB_KEY) return;
+  try {
+    await dbWritePath(DEFAULT_HUB_KEY, "", "PUT", {
+      roomId,
+      updatedAt: new Date().toISOString()
+    });
+  } catch (_) {
+    // Opcjonalne ułatwienie – brak wpływu w razie błędu
+  }
+}
+
+async function resolveRoomIdForLogin() {
+  const manualSecretEl = document.getElementById("login-room-input");
+  const manualSecret = manualSecretEl ? manualSecretEl.value.trim().toUpperCase() : "";
+
+  // 1. Jeśli użytkownik ręcznie wpisał hasło pokoju
+  if (manualSecret) {
+    return await sha256Hex("ROOM_" + manualSecret);
+  }
+
+  // 2. Jeśli pokój pochodzi z linku zaproszenia lub poprzedniego wejścia
+  if (activeRoomId && /^[a-f0-9]{64}$/i.test(activeRoomId)) {
+    return activeRoomId;
+  }
+
+  // 3. Pobierz automatycznie domyślny pokój ekipy z bazy Firebase (_default_hub)
+  const hub = await dbReadRoom(DEFAULT_HUB_KEY);
+  if (hub && hub.roomId && /^[a-f0-9]{64}$/i.test(hub.roomId)) {
+    activeRoomId = hub.roomId;
+    safeStorageSet(STORAGE_KEYS.LAST_ROOM, activeRoomId);
+    return activeRoomId;
+  }
+
+  return "";
+}
+
+async function syncRoomFromCloud(silent = false) {
+  if (!activeRoomId || !currentUser) return;
+  const versionBeforeFetch = mutationVersion;
+  if (!silent) updateStatus("Synchronizacja...");
+
+  try {
+    const data = await dbReadRoom(activeRoomId);
+
+    // Jeśli w trakcie pobierania wykonano nowy zapis (np. dodano znajomego), odrzuć starszą odpowiedź
+    if (versionBeforeFetch !== mutationVersion) return;
+
+    if (!data || !data.users || !data.users[currentUser.id]) {
+      logoutUser("Twoje konto zostało usunięte lub zmieniono pokój.");
+      return;
+    }
+
+    currentUser = data.users[currentUser.id];
+    roomData = data;
+
+    const modeIcon = isCloudMode() ? "☁️ Na żywo" : "💾 Offline";
+    updateStatus(`${modeIcon} • ${Object.keys(roomData.bars).length} lokali`);
+    renderEverything(silent);
+  } catch (err) {
+    updateStatus("⚠️ Błąd połączenia");
+    console.error(err);
+  }
+}
+
+// ============================================================================
+// LOGOWANIE KODEM, AUTO-LOGOWANIE Z ZAPROSZENIA I SESJA
+// ============================================================================
+async function executeCodeLogin(rawCodeInput, isAutoInvite = false) {
+  const errEl = document.getElementById("login-error");
+  const submitBtn = document.getElementById("login-submit-btn");
+  errEl.classList.add("hidden");
+
+  const cleanedCode = cleanUserCode(rawCodeInput);
+  if (!cleanedCode) {
+    errEl.textContent = "Wpisz swój kod dostępu.";
+    errEl.classList.remove("hidden");
+    return;
+  }
+
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = isAutoInvite ? "Logowanie z zaproszenia..." : "Sprawdzanie kodu...";
+  }
+
+  try {
+    const roomIdToUse = await resolveRoomIdForLogin();
+    if (!roomIdToUse) {
+      errEl.textContent =
+        "Otwórz pełny link zaproszenia od Admina lub kliknij „Wpisz ręcznie hasło pokoju”.";
+      errEl.classList.remove("hidden");
+      document.getElementById("room-field-wrap").classList.remove("hidden");
+      return;
+    }
+
+    const data = await dbReadRoom(roomIdToUse);
+    if (!data || !data.users || Object.keys(data.users).length === 0) {
+      errEl.textContent =
+        "Nie znaleziono pokoju ekipy w tej bazie danych. Sprawdź link zaproszenia lub adres Firebase.";
+      errEl.classList.remove("hidden");
+      return;
+    }
+
+    const inputCodeHash = await sha256Hex("PIN_" + cleanedCode);
+
+    // Dopasowanie zarówno po skrócie SHA-256, jak i po kodzie jawnym (odporne na polskie znaki i edycję w konsoli)
+    const matchedUser = Object.values(data.users).find((u) => {
+      if (u.codeHash && u.codeHash === inputCodeHash) return true;
+      if (u.codePreview && cleanUserCode(u.codePreview) === cleanedCode) return true;
+      return false;
+    });
+
+    if (!matchedUser) {
+      errEl.textContent = `Nie znaleziono użytkownika z kodem „${cleanedCode}”. Sprawdź literówki lub poproś Admina o nowy kod.`;
+      errEl.classList.remove("hidden");
+      return;
+    }
+
+    activeRoomId = roomIdToUse;
+    pendingInviteCode = "";
+
+    // Wyczyść jednorazowy parametr ?code= z paska adresu, zostawiając ?room= dla łatwego odświeżania
+    cleanUrlAfterInviteLogin(activeRoomId);
+    finishLogin(matchedUser, data);
+  } catch (err) {
+    errEl.textContent = err.message || "Błąd połączenia z bazą danych Firebase.";
+    errEl.classList.remove("hidden");
+  } finally {
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "Wejdź do mapy";
+    }
+  }
+}
+
+function cleanUrlAfterInviteLogin(roomId) {
+  try {
+    const url = new URL(window.location.href);
+    url.hash = "";
+    url.searchParams.delete("code");
+    if (roomId) url.searchParams.set("room", roomId);
+    if (!CONFIG.FIREBASE_DB_URL && isCloudMode()) {
+      url.searchParams.set("db", getEffectiveDbUrl());
+    }
+    window.history.replaceState(null, "", url.pathname + url.search);
+  } catch (_) {
+    // Ignoruj w starszych webview
+  }
+}
+
+async function tryRestoreSession() {
+  try {
+    const saved = JSON.parse(safeStorageGet(STORAGE_KEYS.SESSION) || "null");
+    if (!saved || !saved.roomId || !saved.userId) return;
+
+    // Jeśli kliknięto link do innego pokoju, nie nadpisuj go starą sesją
+    if (activeRoomId && activeRoomId !== saved.roomId) return;
+
+    const data = await dbReadRoom(saved.roomId);
+    if (data && data.users && data.users[saved.userId]) {
+      const user = data.users[saved.userId];
+      if (!saved.codeHash || user.codeHash === saved.codeHash) {
+        activeRoomId = saved.roomId;
+        finishLogin(user, data);
+      }
+    }
+  } catch (_) {
+    // Pozostań na ekranie logowania
+  }
+}
+
+function finishLogin(user, initialRoomData) {
+  currentUser = user;
+  crewShellRenderedForKey = ""; // Wymuś świeże zbudowanie panelu Ekipy dla zalogowanej roli
+  roomData = normalizeRoomPayload(initialRoomData) || {
+    meta: {},
+    users: { [user.id]: user },
+    bars: {},
+    ratings: {},
+    wishlist: {},
+    meetup: null
+  };
+
+  safeStorageSet(STORAGE_KEYS.LAST_ROOM, activeRoomId);
+  safeStorageSet(
+    STORAGE_KEYS.SESSION,
+    JSON.stringify({ roomId: activeRoomId, userId: user.id, codeHash: user.codeHash || "" })
+  );
+
+  // Admin automatycznie rejestruje ten pokój jako domyślny w bazie, ułatwiając logowanie znajomym
+  if (user.role === "admin") {
+    registerDefaultHubRoom(activeRoomId);
+  }
+
+  document.getElementById("current-user-badge").textContent = `${user.avatar || "🍺"} ${user.name}`;
+  document.getElementById("auth-modal").classList.add("hidden");
+
+  const modeIcon = isCloudMode() ? "☁️ Na żywo" : "💾 Offline";
+  updateStatus(`${modeIcon} • ${Object.keys(roomData.bars).length} lokali`);
+
+  if (map) setTimeout(() => map.invalidateSize(), 150);
+  renderEverything(false);
+
+  if (syncIntervalId) clearInterval(syncIntervalId);
+  syncIntervalId = setInterval(() => {
+    if (!document.hidden) syncRoomFromCloud(true);
+  }, 15000);
+}
+
+function logoutUser(msg = "") {
+  safeStorageRemove(STORAGE_KEYS.SESSION);
+  currentUser = null;
+  crewShellRenderedForKey = "";
+  if (syncIntervalId) clearInterval(syncIntervalId);
+  document.getElementById("login-code-input").value = "";
+  const errEl = document.getElementById("login-error");
+  if (msg) {
+    errEl.textContent = msg;
+    errEl.classList.remove("hidden");
+  } else {
+    errEl.classList.add("hidden");
+  }
+  document.getElementById("auth-modal").classList.remove("hidden");
+}
+
+// ============================================================================
+// IMPORT Z GOOGLE MAPS (CTRL+C -> CTRL+V / ZBIERACZ / KML)
 // ============================================================================
 function injectTopbarGoogleButton() {
   const actions = document.querySelector(".topbar-actions");
@@ -255,7 +677,6 @@ function injectTopbarGoogleButton() {
   actions.insertBefore(btn, addBarBtn);
 }
 
-// Generuje bezpieczny skrypt zakładki (bez .innerHTML, w 100% zgodny z polityką CSP Google Maps)
 function createGoogleMapsCollectorHref() {
   const script = `(function(){
     if(!location.hostname.includes("google.")||!location.pathname.includes("/maps")){
@@ -332,7 +753,7 @@ function createGoogleMapsCollectorHref() {
     var copyBtn=document.createElement("button");
     copyBtn.style.cssText="background:#f59e0b;color:#111;border:none;border-radius:8px;padding:9px;cursor:pointer;font-weight:800;font-size:13px;";
     function renderStat(){
-      stat.textContent="Zebrano już: "+store.size+" lokali. Możesz przewinąć listę lub wpisać kolejne hasło w Google Maps (np. puby Tychy, restauracje Tychy) – licznik sam zbiera wszystko na bieżąco!";
+      stat.textContent="Zebrano już: "+store.size+" lokali. Możesz przewinąć listę lub wpisać kolejne hasło w Google Maps – licznik sam zbiera wszystko na bieżąco!";
       copyBtn.textContent="📋 Skopiuj zebrane ("+store.size+") do aplikacji";
     }
     var watchIv=setInterval(scan,1400);
@@ -407,19 +828,19 @@ function buildGoogleImportModal() {
       </div>
 
       <div class="step-box">
-        <strong>Krok 2: Skopiuj listę lokali z Google Maps (wybierz wygodniejszy sposób)</strong>
+        <strong>Krok 2: Skopiuj listę lokali z Google Maps</strong>
         <p class="muted small-text">
           • <strong>Bez instalacji (myszką):</strong> Przewiń boczną listę wyników w Google Maps w dół, zaznacz ją myszką od góry do dołu i wciśnij <code>Ctrl + C</code>.<br/>
-          • <strong>Automat 1-klik (zbiera 100+ miejsc naraz):</strong> Przeciągnij ten przycisk na pasek zakładek u góry przeglądarki:
+          • <strong>Automat 1-klik:</strong> Przeciągnij ten przycisk na pasek zakładek przeglądarki:
           <a id="gmaps-bookmarklet-link" class="bookmarklet-pill" title="Przeciągnij mnie na pasek zakładek!">🍺 Zbieracz Google Maps</a>
-          i kliknij go będąc na karcie Google Maps.
+          i kliknij go na karcie Google Maps.
         </p>
       </div>
 
       <div id="gmaps-paste-zone" class="gmaps-dropzone" tabindex="0">
         <div style="font-size:1.35rem; margin-bottom:4px;">📋 Kliknij tutaj i wciśnij <strong>Ctrl + V</strong></div>
         <p class="muted small-text" style="margin-bottom:8px;">
-          Możesz wkleić zaznaczoną listę z Google Maps, paczkę ze Zbieracza, pojedyncze linki lub wgrać plik <code>.kml</code> z Google Moje Mapy.
+          Możesz wkleić zaznaczoną listę z Google Maps, paczkę ze Zbieracza, pojedyncze linki lub wgrać plik <code>.kml</code>.
         </p>
         <div style="display:flex; gap:6px; justify-content:center; flex-wrap:wrap;">
           <button type="button" id="read-clipboard-btn" class="btn-primary small">📋 Wklej ze schowka jednym kliknięciem</button>
@@ -428,7 +849,6 @@ function buildGoogleImportModal() {
         <input type="file" id="gmaps-file-input" accept=".kml,.json,.geojson" class="hidden" />
       </div>
 
-      <!-- Sekcja podglądu wykrytych lokali przed zapisem -->
       <div id="gmaps-preview-section" class="hidden" style="display:flex; flex-direction:column; gap:8px;">
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
           <strong id="gmaps-preview-summary" style="color:var(--green); font-size:0.86rem;"></strong>
@@ -451,19 +871,17 @@ function buildGoogleImportModal() {
   `;
   document.body.appendChild(modal);
 
-  // Ustawienie bezpiecznego linku Bookmarkletu
   const bmLink = document.getElementById("gmaps-bookmarklet-link");
   bmLink.href = createGoogleMapsCollectorHref();
   bmLink.addEventListener("click", (e) => {
     e.preventDefault();
-    alert("Chwyć ten pomarańczowy przycisk lewym przyciskiem myszy i przeciągnij go na górny pasek zakładek przeglądarki (Ctrl+Shift+B pokazuje pasek). Następnie kliknij go będąc na otwartej karcie Google Maps!");
+    alert("Chwyć ten pomarańczowy przycisk lewym przyciskiem myszy i przeciągnij go na górny pasek zakładek przeglądarki (Ctrl+Shift+B pokazuje pasek). Następnie kliknij go na otwartej karcie Google Maps!");
   });
 
   const closeModal = () => modal.classList.add("hidden");
   document.getElementById("close-gmaps-modal-top").addEventListener("click", closeModal);
   document.getElementById("close-gmaps-modal-btn").addEventListener("click", closeModal);
 
-  // Obsługa Ctrl+V (zarówno w polu, jak i w całym otwartym oknie importu)
   window.addEventListener("paste", async (e) => {
     if (modal.classList.contains("hidden")) return;
     if (document.activeElement && document.activeElement.id === "gmaps-preview-filter") return;
@@ -473,7 +891,6 @@ function buildGoogleImportModal() {
     await processPastedGoogleData(htmlData, textData);
   });
 
-  // Obsługa przycisku "Wklej ze schowka" (Clipboard API z obsługą text/html oraz text/plain)
   document.getElementById("read-clipboard-btn").addEventListener("click", async (e) => {
     e.stopPropagation();
     let htmlText = "";
@@ -496,21 +913,19 @@ function buildGoogleImportModal() {
         plainText = await navigator.clipboard.readText();
       }
     } catch (_) {
-      alert("Przeglądarka poprosiła o skrót klawiaturowy – kliknij w ramkę i wciśnij na klawiaturze Ctrl + V.");
+      alert("Kliknij w ramkę i wciśnij na klawiaturze Ctrl + V.");
       return;
     }
 
     await processPastedGoogleData(htmlText, plainText);
   });
 
-  // Wgrywanie pliku .kml / .geojson
   document.getElementById("upload-kml-btn").addEventListener("click", (e) => {
     e.stopPropagation();
     document.getElementById("gmaps-file-input").click();
   });
   document.getElementById("gmaps-file-input").addEventListener("change", handleGoogleFileUpload);
 
-  // Przyciski masowego zaznaczania w podglądzie
   document.getElementById("gmaps-preview-filter").addEventListener("input", renderGooglePreviewList);
 
   document.getElementById("gm-sel-tychy-btn").addEventListener("click", () => {
@@ -532,7 +947,6 @@ function buildGoogleImportModal() {
     renderGooglePreviewList();
   });
 
-  // Zapis wybranych lokali z Google Maps do wspólnej bazy Firebase
   document.getElementById("save-gmaps-import-btn").addEventListener("click", async () => {
     const selected = googleImportCandidates.filter((c) => c.selected);
     if (selected.length === 0) {
@@ -547,7 +961,7 @@ function buildGoogleImportModal() {
     try {
       const patchPayload = {};
       selected.forEach((c) => {
-        patchPayload[c.id] = {
+        const barObj = {
           id: c.id,
           name: c.name,
           address: c.address || "Tychy",
@@ -556,11 +970,14 @@ function buildGoogleImportModal() {
           tags: c.tags || [],
           addedBy: currentUser ? currentUser.name : "Google Maps"
         };
+        patchPayload[c.id] = barObj;
+        roomData.bars[c.id] = barObj;
       });
 
       await dbWritePath(activeRoomId, "bars", "PATCH", patchPayload);
       modal.classList.add("hidden");
       googleImportCandidates = [];
+      renderEverything(false);
       await syncRoomFromCloud(false);
       switchSidebarTab("bars");
     } catch (err) {
@@ -579,11 +996,9 @@ function openGoogleImportModal() {
   document.getElementById("google-import-modal").classList.remove("hidden");
 }
 
-// Przetwarza dowolne dane wklejone z Google Maps (JSON Zbieracza, zaznaczony HTML listy lub linki)
 async function processPastedGoogleData(htmlText, plainText) {
   const rawItems = [];
 
-  // 1. Dane ze Zbieracza 1-klik (JSON)
   if (plainText && plainText.trim().startsWith("{")) {
     try {
       const parsed = JSON.parse(plainText.trim());
@@ -591,11 +1006,10 @@ async function processPastedGoogleData(htmlText, plainText) {
         rawItems.push(...parsed.items);
       }
     } catch (_) {
-      // To nie JSON – przejdź dalej
+      // Nie JSON
     }
   }
 
-  // 2. Zaznaczony myszką fragment strony Google Maps (schowek HTML z linkami /maps/place/ i !3d!4d)
   if (rawItems.length === 0 && htmlText && htmlText.includes("/maps/place/")) {
     const doc = new DOMParser().parseFromString(htmlText, "text/html");
     const links = Array.from(doc.querySelectorAll('a[href*="/maps/place/"]'));
@@ -623,7 +1037,6 @@ async function processPastedGoogleData(htmlText, plainText) {
       });
     });
 
-    // Jeśli pierwszy zaznaczony myszką kafelek złapał tytuł bez poprzedzającego znacznika <a>, dociągnij jego GPS
     const headlines = Array.from(doc.querySelectorAll(".fontHeadlineSmall, .qBF1Pd"));
     for (const hl of headlines) {
       const hName = (hl.textContent || "").trim();
@@ -637,11 +1050,9 @@ async function processPastedGoogleData(htmlText, plainText) {
     }
   }
 
-  // 3. Wklejone linki z paska przeglądarki lub z przycisku „Udostępnij” w telefonie
   if (rawItems.length === 0 && plainText) {
     const lines = plainText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    const urlRegex = /https?:\/\/[^\s]+/g;
-    const urls = plainText.match(urlRegex) || [];
+    const urls = plainText.match(/https?:\/\/[^\s]+/g) || [];
 
     for (const u of urls) {
       const coords = extractCoordsFromGoogleUrl(u);
@@ -649,7 +1060,6 @@ async function processPastedGoogleData(htmlText, plainText) {
       if (coords && name) {
         rawItems.push({ name, address: "Tychy", category: "", lat: coords.lat, lng: coords.lng });
       } else if (/maps\.app\.goo\.gl|goo\.gl\/maps/i.test(u)) {
-        // W aplikacji mobilnej Google Maps na Androidzie przed skróconym linkiem znajduje się nazwa lokalu
         const nonUrlLine = lines.find((l) => !l.startsWith("http"));
         if (nonUrlLine) {
           const geocoded = await geocodeNameInTychy(nonUrlLine);
@@ -662,7 +1072,7 @@ async function processPastedGoogleData(htmlText, plainText) {
   if (rawItems.length === 0) {
     alert(
       "Nie wykryto lokali z Google Maps w schowku.\n\n" +
-      "Upewnij się, że na stronie Google Maps zaznaczyłeś myszką boczną listę wyników (Ctrl+C) albo użyłeś pomarańczowego przycisku „Zbieracz Google Maps”."
+      "Na stronie Google Maps zaznacz myszką boczną listę wyników (Ctrl+C) albo użyj przycisku „Zbieracz Google Maps”."
     );
     return;
   }
@@ -674,22 +1084,14 @@ function extractCoordsFromGoogleUrl(url) {
   const re3d = /!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/g;
   let m;
   let last = null;
-  while ((m = re3d.exec(url)) !== null) {
-    last = m;
-  }
-  if (last) {
-    return { lat: Number(last[1]), lng: Number(last[2]) };
-  }
+  while ((m = re3d.exec(url)) !== null) last = m;
+  if (last) return { lat: Number(last[1]), lng: Number(last[2]) };
 
   const atMatch = url.match(/@(-?\d+\.\d+),(-?\d+\.\d+)/);
-  if (atMatch) {
-    return { lat: Number(atMatch[1]), lng: Number(atMatch[2]) };
-  }
+  if (atMatch) return { lat: Number(atMatch[1]), lng: Number(atMatch[2]) };
 
   const qMatch = url.match(/[?&](?:q|ll|query)=(-?\d+\.\d+),(-?\d+\.\d+)/);
-  if (qMatch) {
-    return { lat: Number(qMatch[1]), lng: Number(qMatch[2]) };
-  }
+  if (qMatch) return { lat: Number(qMatch[1]), lng: Number(qMatch[2]) };
   return null;
 }
 
@@ -797,9 +1199,7 @@ function ingestGoogleCandidates(rawItems) {
   const existingBars = Object.values(roomData.bars || {});
   const mergedMap = new Map();
 
-  // Zachowaj wcześniej wklejone pozycje z otwartego okna (można wklejać kilka razy pod rząd!)
   googleImportCandidates.forEach((c) => mergedMap.set(c.id, c));
-
   let skippedExisting = 0;
 
   rawItems.forEach((item) => {
@@ -813,11 +1213,10 @@ function ingestGoogleCandidates(rawItems) {
       return;
     }
 
-    const distKm =
-      Math.hypot(
-        (lat - CONFIG.TYCHY_CENTER[0]) * 111.32,
-        (lng - CONFIG.TYCHY_CENTER[1]) * 71.5
-      );
+    const distKm = Math.hypot(
+      (lat - CONFIG.TYCHY_CENTER[0]) * 111.32,
+      (lng - CONFIG.TYCHY_CENTER[1]) * 71.5
+    );
     const inTychy = distKm <= 9.5;
 
     const catText = String(item.category || "").trim();
@@ -825,10 +1224,7 @@ function ingestGoogleCandidates(rawItems) {
     const isFastFoodOrCafe = DAYTIME_OR_FASTFOOD_RE.test(fullCheck) && !STRICT_BAR_CAT_RE.test(fullCheck);
     const isStrictBar = STRICT_BAR_CAT_RE.test(fullCheck);
 
-    const cleanSlug = name
-      .toLowerCase()
-      .replace(/[^a-z0-9]/g, "")
-      .slice(0, 14);
+    const cleanSlug = name.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 14);
     const id = `gm_${cleanSlug}_${Math.round(lat * 10000)}_${Math.round(lng * 10000)}`;
 
     if (!mergedMap.has(id)) {
@@ -882,7 +1278,7 @@ function renderGooglePreviewList() {
   saveBtn.textContent = `💾 Dodaj zaznaczone (${selectedCount}) do mapy`;
 
   if (visible.length === 0) {
-    listEl.innerHTML = `<p class="muted" style="padding:10px;">Brak pozycji pasujących do wyszukiwania (lub wszystkie wklejone lokale masz już na mapie).</p>`;
+    listEl.innerHTML = `<p class="muted" style="padding:10px;">Brak pozycji pasujących do wyszukiwania.</p>`;
     return;
   }
 
@@ -972,7 +1368,6 @@ function handleGoogleFileUpload(e) {
   reader.readAsText(file);
 }
 
-// Wsparcie wklejania pojedynczego linku Google Maps również w ręcznym oknie „Dodaj bar”
 function injectSingleBarGooglePaste() {
   const barModalCard = document.querySelector("#bar-modal .modal-card");
   const geoRow = document.querySelector("#bar-modal .geo-row");
@@ -1002,7 +1397,7 @@ function injectSingleBarGooglePaste() {
 
     if (!coords) {
       msgEl.style.color = "#fbbf24";
-      msgEl.textContent = "Skopiuj pełny link z paska przeglądarki Google Maps (zawiera współrzędne) lub wpisz nazwę niżej i kliknij 🔍 Szukaj.";
+      msgEl.textContent = "Skopiuj pełny link z paska przeglądarki Google Maps lub wpisz nazwę niżej i kliknij 🔍 Szukaj.";
       return;
     }
 
@@ -1113,153 +1508,7 @@ function pureJsSha256(ascii) {
 }
 
 // ============================================================================
-// KOMUNIKACJA Z BAZĄ (FIREBASE REST LUB TRYB LOKALNY)
-// ============================================================================
-async function dbReadRoom(roomId) {
-  if (isCloudMode()) {
-    const res = await fetch(`${getEffectiveDbUrl()}/rooms/${roomId}.json`);
-    if (!res.ok) throw new Error(`Błąd bazy (${res.status}) – sprawdź Reguły Firebase`);
-    return await res.json();
-  }
-  const allLocal = JSON.parse(localStorage.getItem(STORAGE_KEYS.LOCAL_ROOMS) || "{}");
-  return allLocal[roomId] || null;
-}
-
-async function dbWritePath(roomId, subPath, method, payload) {
-  if (isCloudMode()) {
-    const cleanSub = subPath.replace(/^\/+/, "");
-    const url = `${getEffectiveDbUrl()}/rooms/${roomId}${cleanSub ? "/" + cleanSub : ""}.json`;
-    const opts = { method, headers: { "Content-Type": "application/json" } };
-    if (method !== "DELETE") opts.body = JSON.stringify(payload);
-    const res = await fetch(url, opts);
-    if (!res.ok) throw new Error(`Błąd zapisu (${res.status})`);
-    return;
-  }
-
-  const allLocal = JSON.parse(localStorage.getItem(STORAGE_KEYS.LOCAL_ROOMS) || "{}");
-  if (!allLocal[roomId]) allLocal[roomId] = {};
-  const parts = subPath.replace(/^\/+/, "").split("/").filter(Boolean);
-
-  if (parts.length === 0) {
-    allLocal[roomId] = payload;
-  } else {
-    let ref = allLocal[roomId];
-    for (let i = 0; i < parts.length - 1; i++) {
-      if (!ref[parts[i]] || typeof ref[parts[i]] !== "object") ref[parts[i]] = {};
-      ref = ref[parts[i]];
-    }
-    const last = parts[parts.length - 1];
-    if (method === "DELETE") {
-      delete ref[last];
-    } else if (method === "PATCH" && typeof payload === "object") {
-      ref[last] = { ...(ref[last] || {}), ...payload };
-    } else {
-      ref[last] = payload;
-    }
-  }
-  localStorage.setItem(STORAGE_KEYS.LOCAL_ROOMS, JSON.stringify(allLocal));
-}
-
-async function syncRoomFromCloud(silent = false) {
-  if (!activeRoomId || !currentUser) return;
-  if (!silent) updateStatus("Synchronizacja...");
-
-  try {
-    const data = await dbReadRoom(activeRoomId);
-    if (!data || !data.users || !data.users[currentUser.id]) {
-      logoutUser("Twoje konto nie istnieje już w tej ekipie.");
-      return;
-    }
-
-    currentUser = data.users[currentUser.id];
-    roomData = {
-      meta: data.meta || {},
-      users: data.users || {},
-      bars: data.bars || {},
-      ratings: data.ratings || {},
-      wishlist: data.wishlist || {},
-      meetup: data.meetup || null
-    };
-
-    const modeIcon = isCloudMode() ? "☁️ Na żywo" : "💾 Offline";
-    updateStatus(`${modeIcon} • ${Object.keys(roomData.bars).length} lokali`);
-    renderEverything();
-  } catch (err) {
-    updateStatus("⚠️ Błąd połączenia");
-    console.error(err);
-  }
-}
-
-// ============================================================================
-// LOGOWANIE I TWORZENIE POKOJU EKIPY
-// ============================================================================
-async function tryRestoreSession() {
-  try {
-    const saved = JSON.parse(localStorage.getItem(STORAGE_KEYS.SESSION) || "null");
-    if (!saved || !saved.roomId || !saved.userId) return;
-    if (activeRoomId && activeRoomId !== saved.roomId) return;
-
-    const data = await dbReadRoom(saved.roomId);
-    if (data && data.users && data.users[saved.userId]) {
-      const user = data.users[saved.userId];
-      if (user.codeHash === saved.codeHash) {
-        activeRoomId = saved.roomId;
-        finishLogin(user, data);
-      }
-    }
-  } catch (_) {
-    // Pozostań na ekranie logowania
-  }
-}
-
-function finishLogin(user, initialRoomData) {
-  currentUser = user;
-  roomData = {
-    meta: initialRoomData.meta || {},
-    users: initialRoomData.users || {},
-    bars: initialRoomData.bars || {},
-    ratings: initialRoomData.ratings || {},
-    wishlist: initialRoomData.wishlist || {},
-    meetup: initialRoomData.meetup || null
-  };
-
-  localStorage.setItem(
-    STORAGE_KEYS.SESSION,
-    JSON.stringify({ roomId: activeRoomId, userId: user.id, codeHash: user.codeHash })
-  );
-
-  document.getElementById("current-user-badge").textContent = `${user.avatar || "🍺"} ${user.name}`;
-  document.getElementById("auth-modal").classList.add("hidden");
-
-  const modeIcon = isCloudMode() ? "☁️ Na żywo" : "💾 Offline";
-  updateStatus(`${modeIcon} • ${Object.keys(roomData.bars).length} lokali`);
-
-  if (map) setTimeout(() => map.invalidateSize(), 150);
-  renderEverything();
-
-  if (syncIntervalId) clearInterval(syncIntervalId);
-  syncIntervalId = setInterval(() => {
-    if (!document.hidden) syncRoomFromCloud(true);
-  }, 15000);
-}
-
-function logoutUser(msg = "") {
-  localStorage.removeItem(STORAGE_KEYS.SESSION);
-  currentUser = null;
-  if (syncIntervalId) clearInterval(syncIntervalId);
-  document.getElementById("login-code-input").value = "";
-  const errEl = document.getElementById("login-error");
-  if (msg) {
-    errEl.textContent = msg;
-    errEl.classList.remove("hidden");
-  } else {
-    errEl.classList.add("hidden");
-  }
-  document.getElementById("auth-modal").classList.remove("hidden");
-}
-
-// ============================================================================
-// MAPA I INTERAKCJE
+// MAPA I ZDARZENIA INTERFEJSU
 // ============================================================================
 function initMap() {
   map = L.map("map").setView(CONFIG.TYCHY_CENTER, CONFIG.DEFAULT_ZOOM);
@@ -1326,11 +1575,12 @@ function setPinPickMode(mode, text = "") {
 function bindEvents() {
   document.getElementById("save-db-url-btn").addEventListener("click", () => {
     const val = document.getElementById("db-url-input").value.trim();
-    if (!val.startsWith("https://")) {
+    if (!/^https:\/\//i.test(val)) {
       alert("Wklej poprawny adres zaczynający się od https://");
       return;
     }
-    localStorage.setItem(STORAGE_KEYS.DB_URL, val);
+    runtimeDbUrl = val.replace(/\/+$/, "");
+    safeStorageSet(STORAGE_KEYS.DB_URL, runtimeDbUrl);
     checkDbSetupUI();
   });
 
@@ -1353,53 +1603,24 @@ function bindEvents() {
     document.getElementById("login-form").classList.add("hidden");
   });
 
+  const toggleRoomBtn = document.getElementById("toggle-room-field-btn");
+  if (toggleRoomBtn) {
+    toggleRoomBtn.addEventListener("click", () => {
+      document.getElementById("room-field-wrap").classList.toggle("hidden");
+    });
+  }
+
   document.getElementById("change-room-btn").addEventListener("click", () => {
     activeRoomId = "";
-    history.replaceState(null, "", location.pathname);
+    safeStorageRemove(STORAGE_KEYS.LAST_ROOM);
     document.getElementById("invite-room-info").classList.add("hidden");
     document.getElementById("room-field-wrap").classList.remove("hidden");
   });
 
   document.getElementById("login-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const errEl = document.getElementById("login-error");
-    errEl.classList.add("hidden");
-
-    try {
-      let roomIdToUse = activeRoomId;
-      if (!roomIdToUse) {
-        const roomSecret = document.getElementById("login-room-input").value.trim().toUpperCase();
-        if (!roomSecret) {
-          errEl.textContent = "Wpisz wspólne hasło ekipy (lub otwórz link zaproszenia od Admina).";
-          errEl.classList.remove("hidden");
-          return;
-        }
-        roomIdToUse = await sha256Hex("ROOM_" + roomSecret);
-      }
-
-      const rawCode = document.getElementById("login-code-input").value.trim().toUpperCase();
-      const inputCodeHash = await sha256Hex("PIN_" + rawCode);
-
-      const data = await dbReadRoom(roomIdToUse);
-      if (!data || !data.users) {
-        errEl.textContent = "Nie znaleziono tej ekipy. Jeśli startujesz pierwszy raz, wybierz „Załóż nową ekipę”.";
-        errEl.classList.remove("hidden");
-        return;
-      }
-
-      const matchedUser = Object.values(data.users).find((u) => u.codeHash === inputCodeHash);
-      if (!matchedUser) {
-        errEl.textContent = "Nieprawidłowy indywidualny kod dostępu.";
-        errEl.classList.remove("hidden");
-        return;
-      }
-
-      activeRoomId = roomIdToUse;
-      finishLogin(matchedUser, data);
-    } catch (err) {
-      errEl.textContent = err.message || "Błąd połączenia z bazą danych.";
-      errEl.classList.remove("hidden");
-    }
+    const rawCode = document.getElementById("login-code-input").value;
+    await executeCodeLogin(rawCode, false);
   });
 
   document.getElementById("create-room-form").addEventListener("submit", async (e) => {
@@ -1410,12 +1631,12 @@ function bindEvents() {
     try {
       const roomSecret = document.getElementById("create-room-input").value.trim().toUpperCase();
       const adminName = document.getElementById("create-admin-name").value.trim();
-      const adminCode = document.getElementById("create-admin-code").value.trim().toUpperCase();
+      const adminCode = cleanUserCode(document.getElementById("create-admin-code").value);
 
       const newRoomId = await sha256Hex("ROOM_" + roomSecret);
       const existing = await dbReadRoom(newRoomId);
 
-      if (existing && existing.users) {
+      if (existing && existing.users && Object.keys(existing.users).length > 0) {
         errEl.textContent = "Pokój o tym haśle już istnieje! Przełącz na „Wejdź z kodem” lub wymyśl inne hasło.";
         errEl.classList.remove("hidden");
         return;
@@ -1444,6 +1665,7 @@ function bindEvents() {
 
       await dbWritePath(newRoomId, "", "PUT", initialPayload);
       activeRoomId = newRoomId;
+      await registerDefaultHubRoom(newRoomId);
       finishLogin(adminUser, initialPayload);
       openGoogleImportModal();
     } catch (err) {
@@ -1525,7 +1747,7 @@ function switchSidebarTab(tabName) {
 function openBarModal(existingBar = null, defaultAddr = "") {
   document.getElementById("bar-modal-title").textContent = existingBar
     ? "✏️ Edytuj lokal"
-    : "➕ Dodaj pojedynczy lokal (lub użyj 📍 Import z Google)";
+    : "➕ Dodaj pojedynczy lokal";
   document.getElementById("bar-edit-id").value = existingBar ? existingBar.id : "";
   document.getElementById("bar-name-input").value = existingBar ? existingBar.name : "";
   document.getElementById("bar-address-input").value = existingBar ? existingBar.address : defaultAddr;
@@ -1548,13 +1770,12 @@ function openBarModal(existingBar = null, defaultAddr = "") {
     </label>
   `).join("");
 
-  // Przycisk wskazania palcem na mapie wewnątrz modala
   if (!document.getElementById("pick-on-map-helper-btn")) {
     const pickBtn = document.createElement("button");
     pickBtn.type = "button";
     pickBtn.id = "pick-on-map-helper-btn";
     pickBtn.className = "btn-secondary small";
-    pickBtn.textContent = "🎯 Lub kliknij punkt na mapie";
+    pickBtn.textContent = "🎯 Wskaż na mapie";
     pickBtn.addEventListener("click", () => {
       document.getElementById("bar-modal").classList.add("hidden");
       setPinPickMode("new_bar", "🎯 Kliknij w wybrane miejsce na mapie Tychów.");
@@ -1579,7 +1800,7 @@ async function searchAddressInTychy() {
     if (!nameEl.value) nameEl.value = hit.name;
     document.getElementById("bar-address-input").value = hit.address;
   } else {
-    alert("Nie znaleziono – wklej wyżej link z Google Maps albo kliknij „🎯 Lub kliknij punkt na mapie”.");
+    alert("Nie znaleziono – wklej wyżej link z Google Maps albo kliknij „🎯 Wskaż na mapie”.");
   }
   btn.textContent = "🔍 Szukaj";
 }
@@ -1587,7 +1808,6 @@ async function searchAddressInTychy() {
 async function handleSaveBarForm(e) {
   e.preventDefault();
   if (!pendingCoords) {
-    // Spróbuj automatycznie znaleźć po wpisanej nazwie/adresie w Tychach
     const fallbackQuery =
       document.getElementById("bar-address-input").value.trim() ||
       document.getElementById("bar-name-input").value.trim();
@@ -1595,7 +1815,7 @@ async function handleSaveBarForm(e) {
     if (autoGeo) {
       pendingCoords = { lat: autoGeo.lat, lng: autoGeo.lng };
     } else {
-      alert("Wklej link z Google Maps lub kliknij przycisk „🎯 Lub kliknij punkt na mapie”.");
+      alert("Wklej link z Google Maps lub kliknij przycisk „🎯 Wskaż na mapie”.");
       return;
     }
   }
@@ -1619,15 +1839,17 @@ async function handleSaveBarForm(e) {
     addedBy: prev.addedBy || currentUser.name
   };
 
+  roomData.bars[id] = barPayload;
   await dbWritePath(activeRoomId, `bars/${id}`, "PUT", barPayload);
   document.getElementById("bar-modal").classList.add("hidden");
+  renderEverything(false);
   await syncRoomFromCloud(false);
   switchSidebarTab("bars");
   openBarDetail(id, true);
 }
 
 // ============================================================================
-// PRZELICZANIE DANYCH I RENDEROWANIE WSZYSTKICH WIDOKÓW
+// PRZELICZANIE DANYCH I RENDEROWANIE WIDOKÓW (BEZ RESETOWANIA FORMULARZY!)
 // ============================================================================
 function getEnrichedBars() {
   return Object.values(roomData.bars || {}).map((bar) => {
@@ -1698,16 +1920,17 @@ function renderTagFilterChips() {
   });
 }
 
-function renderEverything() {
+function renderEverything(isSilentSync = false) {
   renderBarsTab();
   renderMeetupTab();
   renderStatsTab();
-  renderCrewTab();
+  renderCrewTab(); // Bezpieczne: aktualizuje wyłącznie listę osób, nie rusza formularza dodawania!
 
   const hasActiveMeetup = Boolean(roomData.meetup && roomData.meetup.active);
   document.getElementById("meetup-badge").classList.toggle("hidden", !hasActiveMeetup);
 
-  if (selectedBarId) {
+  // Nie nadpisuj widoku szczegółów baru podczas cichej synchronizacji w tle, aby nie skasować wpisywanego komentarza
+  if (selectedBarId && !isSilentSync) {
     openBarDetail(selectedBarId, false);
   }
 }
@@ -1789,7 +2012,7 @@ function renderBarsTab() {
     ? `
       <div class="card-box" style="border-color:var(--accent); background:rgba(245,158,11,0.08);">
         <strong>📍 Dodaj wszystkie ulubione miejsca prosto z Google Maps</strong>
-        <p class="muted small-text">Zaznacz listę barów i restauracji w Google Maps (<code>Ctrl+C</code> ➔ <code>Ctrl+V</code>) lub użyj Zbieracza 1-klik, aby w 15 sekund wrzucić tu 50–100+ lokali:</p>
+        <p class="muted small-text">Zaznacz listę barów i restauracji w Google Maps (<code>Ctrl+C</code> → <code>Ctrl+V</code>) lub użyj Zbieracza 1-klik:</p>
         <button type="button" id="sidebar-gmaps-import-btn" class="btn-primary small full-width">📍 Otwórz szybki import z Google Maps</button>
       </div>
     `
@@ -1996,12 +2219,16 @@ function openBarDetail(barId, flyTo = false) {
   });
 
   document.getElementById("wish-btn").addEventListener("click", async () => {
+    if (!roomData.wishlist[bar.id]) roomData.wishlist[bar.id] = {};
     if (bar.iWantToGo) {
+      delete roomData.wishlist[bar.id][currentUser.id];
       await dbWritePath(activeRoomId, `wishlist/${bar.id}/${currentUser.id}`, "DELETE");
     } else {
+      roomData.wishlist[bar.id][currentUser.id] = true;
       await dbWritePath(activeRoomId, `wishlist/${bar.id}/${currentUser.id}`, "PUT", true);
     }
-    await syncRoomFromCloud(true);
+    renderEverything(false);
+    await syncRoomFromCloud(false);
   });
 
   detailEl.querySelectorAll(".toggle-venue-tag").forEach((chip) => {
@@ -2010,8 +2237,10 @@ function openBarDetail(barId, flyTo = false) {
       const nextTags = bar.tags.includes(tid)
         ? bar.tags.filter((x) => x !== tid)
         : [...bar.tags, tid];
+      if (roomData.bars[bar.id]) roomData.bars[bar.id].tags = nextTags;
       await dbWritePath(activeRoomId, `bars/${bar.id}/tags`, "PUT", nextTags);
-      await syncRoomFromCloud(true);
+      renderEverything(false);
+      await syncRoomFromCloud(false);
     });
   });
 
@@ -2023,10 +2252,14 @@ function openBarDetail(barId, flyTo = false) {
     });
     document.getElementById("delete-bar-btn").addEventListener("click", async () => {
       if (!confirm(`Usunąć lokal „${bar.name}” wraz z jego ocenami?`)) return;
+      delete roomData.bars[bar.id];
+      delete roomData.ratings[bar.id];
+      delete roomData.wishlist[bar.id];
+      selectedBarId = null;
       await dbWritePath(activeRoomId, `bars/${bar.id}`, "DELETE");
       await dbWritePath(activeRoomId, `ratings/${bar.id}`, "DELETE");
       await dbWritePath(activeRoomId, `wishlist/${bar.id}`, "DELETE");
-      selectedBarId = null;
+      renderEverything(false);
       await syncRoomFromCloud(false);
     });
   }
@@ -2057,21 +2290,27 @@ function openBarDetail(barId, flyTo = false) {
       ratingPayload[c.key] = Number(group.dataset.value || 0);
     });
 
+    if (!roomData.ratings[bar.id]) roomData.ratings[bar.id] = {};
+    roomData.ratings[bar.id][currentUser.id] = ratingPayload;
     await dbWritePath(activeRoomId, `ratings/${bar.id}/${currentUser.id}`, "PUT", ratingPayload);
 
     const newPriceRaw = document.getElementById("rate-beer-price").value.trim();
     if (newPriceRaw && Number(newPriceRaw) > 0) {
-      await dbWritePath(activeRoomId, `bars/${bar.id}`, "PATCH", {
+      const pricePatch = {
         beerPrice: Number(newPriceRaw),
         beerPriceBy: currentUser.name,
         beerPriceDate: today
-      });
+      };
+      if (roomData.bars[bar.id]) Object.assign(roomData.bars[bar.id], pricePatch);
+      await dbWritePath(activeRoomId, `bars/${bar.id}`, "PATCH", pricePatch);
     }
 
     if (bar.iWantToGo) {
+      if (roomData.wishlist[bar.id]) delete roomData.wishlist[bar.id][currentUser.id];
       await dbWritePath(activeRoomId, `wishlist/${bar.id}/${currentUser.id}`, "DELETE");
     }
 
+    renderEverything(false);
     await syncRoomFromCloud(false);
   });
 }
@@ -2189,14 +2428,14 @@ function renderMeetupTab() {
   wrap.querySelectorAll(".rsvp-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
       await dbWritePath(activeRoomId, `meetup/rsvp/${currentUser.id}`, "PUT", btn.dataset.rsvp);
-      await syncRoomFromCloud(true);
+      await syncRoomFromCloud(false);
     });
   });
 
   wrap.querySelectorAll(".vote-option").forEach((opt) => {
     opt.addEventListener("click", async () => {
       await dbWritePath(activeRoomId, `meetup/votes/${currentUser.id}`, "PUT", opt.dataset.bar);
-      await syncRoomFromCloud(true);
+      await syncRoomFromCloud(false);
     });
   });
 
@@ -2204,6 +2443,7 @@ function renderMeetupTab() {
   if (endBtn) {
     endBtn.addEventListener("click", async () => {
       if (!confirm("Zakończyć bieżącą ustawkę?")) return;
+      roomData.meetup = null;
       await dbWritePath(activeRoomId, "meetup", "DELETE");
       await syncRoomFromCloud(false);
     });
@@ -2246,6 +2486,7 @@ async function handleCreateMeetup(e) {
     votes: {}
   };
 
+  roomData.meetup = payload;
   await dbWritePath(activeRoomId, "meetup", "PUT", payload);
   document.getElementById("meetup-modal").classList.add("hidden");
   await syncRoomFromCloud(false);
@@ -2370,161 +2611,280 @@ function renderStatsTab() {
 }
 
 // ============================================================================
-// ZAKŁADKA 4: EKIPA I PANEL ADMINA
+// ZAKŁADKA 4: EKIPA I PANEL ADMINA (STABILNY FORMULARZ BEZ CZYSZCZENIA PÓL!)
 // ============================================================================
+function buildInviteUrl(userCode = "") {
+  const url = new URL(window.location.href);
+  url.hash = "";
+  url.search = "";
+  if (activeRoomId) {
+    url.searchParams.set("room", activeRoomId);
+  }
+  if (userCode) {
+    url.searchParams.set("code", cleanUserCode(userCode));
+  }
+  if (!CONFIG.FIREBASE_DB_URL && isCloudMode()) {
+    url.searchParams.set("db", getEffectiveDbUrl());
+  }
+  return url.toString();
+}
+
 function renderCrewTab() {
+  if (!currentUser) return;
+
   const wrap = document.getElementById("crew-content");
-  const isAdmin = currentUser && currentUser.role === "admin";
-  const members = Object.values(roomData.users || {});
-  const baseLink = buildInviteUrl();
+  const isAdmin = currentUser.role === "admin";
+  const shellKey = `${activeRoomId}_${currentUser.id}_${currentUser.role}_${Boolean(CONFIG.FIREBASE_DB_URL)}`;
 
-  wrap.innerHTML = `
-    <div class="card-box" style="border-color:var(--accent);">
-      <h3>📍 Hurtowy import z Google Maps</h3>
-      <p class="muted small-text">
-        Przerzuć bary, puby i restauracje bezpośrednio z wyszukiwarki Google Maps (zaznaczając listę <code>Ctrl+C</code> ➔ <code>Ctrl+V</code> lub używając Zbieracza 1-klik).
-      </p>
-      <button type="button" id="crew-gmaps-import-btn" class="btn-primary full-width">📍 Otwórz import z Google Maps</button>
-    </div>
+  // Szkielet z formularzem dodawania znajomego budujemy TYLKO RAZ, dzięki czemu synchronizacja w tle nigdy nie czyści wpisywanego tekstu!
+  if (crewShellRenderedForKey !== shellKey || !document.getElementById("crew-members-list")) {
+    crewShellRenderedForKey = shellKey;
 
-    <div class="card-box">
-      <h3>👥 Członkowie ekipy (${members.length})</h3>
-      <p class="muted small-text">
-        ${isAdmin
-          ? "Twórz kody dla znajomych i kopiuj gotowe zaproszenia."
-          : "Lista osób mających dostęp do Waszej wspólnej mapy Tychów."}
-      </p>
+    const missingHardcodedDbWarning = isAdmin && !CONFIG.FIREBASE_DB_URL && isCloudMode()
+      ? `
+        <div class="card-box" style="border-color:#fbbf24; background:rgba(245,158,11,0.08);">
+          <strong>💡 Wskazówka dla GitHuba</strong>
+          <p class="muted small-text">
+            Twój adres Firebase jest teraz zapisany lokalnie w przeglądarce (dołączamy go automatycznie do linków zaproszeń). Aby każde urządzenie łączyło się z bazą także z czystego adresu strony, wklej tę linijkę na górze <code>app.js</code> na GitHubie:
+          </p>
+          <button type="button" id="copy-db-config-line-btn" class="btn-secondary small full-width">📋 Skopiuj linijkę FIREBASE_DB_URL</button>
+        </div>
+      `
+      : "";
 
-      ${members.map((m) => `
-        <div class="member-row">
-          <div>
-            <strong>${escapeHtml(m.avatar || "🍺")} ${escapeHtml(m.name)}</strong>
-            ${m.role === "admin" ? `<span class="mini-tag">Admin</span>` : ""}
-            ${isAdmin && m.codePreview ? `<div class="muted small-text">Kod: <code>${escapeHtml(m.codePreview)}</code></div>` : ""}
+    wrap.innerHTML = `
+      ${missingHardcodedDbWarning}
+
+      <div class="card-box" style="border-color:var(--accent);">
+        <h3>📍 Hurtowy import z Google Maps</h3>
+        <p class="muted small-text">
+          Przerzuć bary, puby i restauracje bezpośrednio z wyszukiwarki Google Maps (<code>Ctrl+C</code> → <code>Ctrl+V</code> lub Zbieraczem 1-klik).
+        </p>
+        <button type="button" id="crew-gmaps-import-btn" class="btn-primary full-width">📍 Otwórz import z Google Maps</button>
+      </div>
+
+      ${isAdmin ? `
+        <form id="add-friend-form" class="card-box">
+          <h3>➕ Dodaj znajomego</h3>
+          <label class="small-text muted">Imię / Ksywka</label>
+          <input type="text" id="friend-name-input" placeholder="np. Marek" autocomplete="off" required />
+
+          <label class="small-text muted">Indywidualny kod logowania dla tej osoby</label>
+          <input type="text" id="friend-code-input" placeholder="np. MAREK77" autocomplete="off" required />
+
+          <label class="small-text muted">Ikona obok imienia</label>
+          <select id="friend-avatar-select">
+            ${AVATARS.map((av) => `<option value="${av}">${av}</option>`).join("")}
+          </select>
+
+          <div id="add-friend-feedback" class="hidden"></div>
+          <button type="submit" id="add-friend-submit-btn" class="btn-primary full-width">Utwórz konto znajomego</button>
+        </form>
+      ` : ""}
+
+      <div class="card-box">
+        <h3 id="crew-members-heading">👥 Członkowie ekipy</h3>
+        <p class="muted small-text">
+          ${isAdmin
+            ? "Kliknij „📋 Zaproszenie” (pełna wiadomość) lub „🔗 Link” (sam link logujący 1 kliknięciem) i wyślij znajomemu."
+            : "Lista osób mających dostęp do Waszej wspólnej mapy Tychów."}
+        </p>
+        <div id="crew-members-list" style="display:flex; flex-direction:column; gap:7px;"></div>
+      </div>
+
+      ${isAdmin ? `
+        <div class="card-box">
+          <h3>🛡️ Kopia zapasowa Admina</h3>
+          <p class="muted small-text">Pobierz pełną kopię wszystkich barów, ocen i kont do pliku JSON.</p>
+          <div style="display:flex; gap:8px;">
+            <button type="button" id="export-backup-btn" class="btn-secondary full-width">⬇️ Pobierz kopię</button>
+            <button type="button" id="import-backup-btn" class="btn-secondary full-width">⬆️ Wgraj kopię</button>
           </div>
-          ${isAdmin ? `
-            <div style="display:flex; gap:5px;">
-              ${m.codePreview ? `<button class="btn-secondary small copy-invite-btn" data-name="${escapeHtml(m.name)}" data-code="${escapeHtml(m.codePreview)}">📋 Zaproszenie</button>` : ""}
-              ${m.id !== currentUser.id ? `<button class="btn-danger small remove-member-btn" data-uid="${escapeHtml(m.id)}">Usuń</button>` : ""}
-            </div>
-          ` : ""}
         </div>
-      `).join("")}
-    </div>
-
-    ${isAdmin ? `
-      <form id="add-friend-form" class="card-box">
-        <h3>➕ Dodaj znajomego</h3>
-        <label class="small-text muted">Imię / Ksywka</label>
-        <input type="text" id="friend-name-input" placeholder="np. Marek" required />
-
-        <label class="small-text muted">Indywidualny kod logowania dla tej osoby</label>
-        <input type="text" id="friend-code-input" placeholder="np. MAREK77" required />
-
-        <label class="small-text muted">Ikona obok imienia</label>
-        <select id="friend-avatar-select">
-          ${AVATARS.map((av) => `<option value="${av}">${av}</option>`).join("")}
-        </select>
-
-        <button type="submit" class="btn-primary full-width">Utwórz konto znajomego</button>
-      </form>
-
-      <div class="card-box">
-        <h3>🛡️ Kopia zapasowa Admina</h3>
-        <p class="muted small-text">Pobierz pełną kopię wszystkich barów, ocen i kont do pliku JSON.</p>
-        <div style="display:flex; gap:8px;">
-          <button type="button" id="export-backup-btn" class="btn-secondary full-width">⬇️ Pobierz kopię</button>
-          <button type="button" id="import-backup-btn" class="btn-secondary full-width">⬆️ Wgraj kopię</button>
+      ` : `
+        <div class="card-box">
+          <h3>🔗 Link do naszej mapy</h3>
+          <p class="muted small-text">Możesz dodać tę stronę do ekranu głównego telefonu w menu przeglądarki.</p>
+          <button type="button" id="copy-raw-link-btn" class="btn-secondary full-width">📋 Kopiuj adres pokoju</button>
         </div>
-      </div>
-    ` : `
-      <div class="card-box">
-        <h3>🔗 Link do naszej mapy</h3>
-        <p class="muted small-text">Możesz zapisać tę stronę na ekranie głównym telefonu w menu przeglądarki.</p>
-        <button type="button" id="copy-raw-link-btn" class="btn-secondary full-width">📋 Kopiuj adres pokoju</button>
-      </div>
-    `}
-  `;
+      `}
+    `;
 
-  document.getElementById("crew-gmaps-import-btn").addEventListener("click", openGoogleImportModal);
+    document.getElementById("crew-gmaps-import-btn").addEventListener("click", openGoogleImportModal);
 
-  if (!isAdmin) {
-    const copyBtn = document.getElementById("copy-raw-link-btn");
-    if (copyBtn) {
-      copyBtn.addEventListener("click", () => {
-        navigator.clipboard.writeText(baseLink);
-        copyBtn.textContent = "✅ Skopiowano link!";
+    const copyConfigBtn = document.getElementById("copy-db-config-line-btn");
+    if (copyConfigBtn) {
+      copyConfigBtn.addEventListener("click", async () => {
+        await copyTextSafe(`FIREBASE_DB_URL: "${getEffectiveDbUrl()}",`);
+        copyConfigBtn.textContent = "✅ Skopiowano linijkę do wklejenia w app.js!";
+        setTimeout(() => (copyConfigBtn.textContent = "📋 Skopiuj linijkę FIREBASE_DB_URL"), 2800);
       });
     }
-    return;
+
+    if (!isAdmin) {
+      const copyBtn = document.getElementById("copy-raw-link-btn");
+      if (copyBtn) {
+        copyBtn.addEventListener("click", async () => {
+          await copyTextSafe(buildInviteUrl(""));
+          copyBtn.textContent = "✅ Skopiowano link!";
+        });
+      }
+    } else {
+      // Obsługa formularza dodawania znajomego (z blokadą przycisku i natychmiastowym dopisaniem do listy)
+      document.getElementById("add-friend-form").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const nameEl = document.getElementById("friend-name-input");
+        const codeEl = document.getElementById("friend-code-input");
+        const avatarEl = document.getElementById("friend-avatar-select");
+        const submitBtn = document.getElementById("add-friend-submit-btn");
+        const feedbackEl = document.getElementById("add-friend-feedback");
+
+        const name = nameEl.value.trim();
+        const rawCode = cleanUserCode(codeEl.value);
+        const avatar = avatarEl.value;
+
+        if (!name || !rawCode) return;
+
+        submitBtn.disabled = true;
+        submitBtn.textContent = "Zapisywanie w bazie...";
+        feedbackEl.classList.add("hidden");
+
+        try {
+          const codeHash = await sha256Hex("PIN_" + rawCode);
+
+          const duplicate = Object.values(roomData.users || {}).find(
+            (u) => u.codeHash === codeHash || cleanUserCode(u.codePreview) === rawCode
+          );
+          if (duplicate) {
+            feedbackEl.className = "error-msg";
+            feedbackEl.textContent = `Kod „${rawCode}” ma już użytkownik ${duplicate.name}. Wymyśl inny kod.`;
+            feedbackEl.classList.remove("hidden");
+            return;
+          }
+
+          const uid = "u_" + Date.now();
+          const newMember = {
+            id: uid,
+            name,
+            avatar,
+            role: "member",
+            codePreview: rawCode,
+            codeHash
+          };
+
+          // Natychmiast dodaj w pamięci i zapisz w Firebase
+          roomData.users[uid] = newMember;
+          renderCrewMembersListOnly();
+
+          await dbWritePath(activeRoomId, `users/${uid}`, "PUT", newMember);
+          await registerDefaultHubRoom(activeRoomId);
+
+          // Wyczyść formularz dopiero PO udanym zapisie w bazie
+          nameEl.value = "";
+          codeEl.value = "";
+          feedbackEl.className = "success-toast";
+          feedbackEl.textContent = `✅ Dodano użytkownika ${name} (kod: ${rawCode})! Kliknij niżej „📋 Zaproszenie”.`;
+          feedbackEl.classList.remove("hidden");
+
+          await syncRoomFromCloud(false);
+        } catch (err) {
+          feedbackEl.className = "error-msg";
+          feedbackEl.textContent = "Błąd zapisu użytkownika: " + (err.message || err);
+          feedbackEl.classList.remove("hidden");
+        } finally {
+          submitBtn.disabled = false;
+          submitBtn.textContent = "Utwórz konto znajomego";
+        }
+      });
+
+      document.getElementById("export-backup-btn").addEventListener("click", () => {
+        const blob = new Blob([JSON.stringify(roomData, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `tyskie-bary-ekipa-${new Date().toISOString().slice(0, 10)}.json`;
+        a.click();
+        URL.revokeObjectURL(url);
+      });
+
+      document.getElementById("import-backup-btn").addEventListener("click", () => {
+        document.getElementById("import-backup-input").click();
+      });
+    }
   }
 
-  wrap.querySelectorAll(".copy-invite-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const msg = `Hej ${btn.dataset.name}! Wbijaj na naszą mapę Tyskich Barów 🍻\nLink: ${baseLink}\nTwój kod logowania: ${btn.dataset.code}`;
-      navigator.clipboard.writeText(msg);
+  renderCrewMembersListOnly();
+}
+
+function renderCrewMembersListOnly() {
+  const listEl = document.getElementById("crew-members-list");
+  const headingEl = document.getElementById("crew-members-heading");
+  if (!listEl || !currentUser) return;
+
+  const isAdmin = currentUser.role === "admin";
+  const members = Object.values(roomData.users || {}).sort((a, b) => {
+    if (a.role !== b.role) return a.role === "admin" ? -1 : 1;
+    return (a.name || "").localeCompare(b.name || "", "pl");
+  });
+
+  if (headingEl) {
+    headingEl.textContent = `👥 Członkowie ekipy (${members.length})`;
+  }
+
+  listEl.innerHTML = members.map((m) => `
+    <div class="member-row" style="flex-wrap:wrap;">
+      <div>
+        <strong>${escapeHtml(m.avatar || "🍺")} ${escapeHtml(m.name)}</strong>
+        ${m.role === "admin" ? `<span class="mini-tag">Admin</span>` : ""}
+        ${isAdmin && m.codePreview ? `<div class="muted small-text">Kod: <code>${escapeHtml(m.codePreview)}</code></div>` : ""}
+      </div>
+      ${isAdmin ? `
+        <div style="display:flex; gap:5px; flex-wrap:wrap;">
+          ${m.codePreview ? `
+            <button type="button" class="btn-secondary small copy-invite-btn" data-name="${escapeHtml(m.name)}" data-code="${escapeHtml(m.codePreview)}">📋 Zaproszenie</button>
+            <button type="button" class="btn-secondary small copy-direct-link-btn" data-code="${escapeHtml(m.codePreview)}" title="Kopiuj sam link automatycznego logowania">🔗 Link</button>
+          ` : ""}
+          ${m.id !== currentUser.id ? `<button type="button" class="btn-danger small remove-member-btn" data-uid="${escapeHtml(m.id)}">Usuń</button>` : ""}
+        </div>
+      ` : ""}
+    </div>
+  `).join("");
+
+  if (!isAdmin) return;
+
+  listEl.querySelectorAll(".copy-invite-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const personalUrl = buildInviteUrl(btn.dataset.code);
+      const msg =
+        `Hej ${btn.dataset.name}! Wbijaj na naszą mapę Tyskich Barów 🍻\n` +
+        `Kliknij swój link (zaloguje Cię automatycznie):\n${personalUrl}\n` +
+        `Twój kod zapasowy: ${btn.dataset.code}`;
+      await copyTextSafe(msg);
       btn.textContent = "✅ Skopiowano!";
-      setTimeout(() => (btn.textContent = "📋 Zaproszenie"), 2000);
+      setTimeout(() => (btn.textContent = "📋 Zaproszenie"), 2200);
     });
   });
 
-  wrap.querySelectorAll(".remove-member-btn").forEach((btn) => {
+  listEl.querySelectorAll(".copy-direct-link-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const personalUrl = buildInviteUrl(btn.dataset.code);
+      await copyTextSafe(personalUrl);
+      btn.textContent = "✅ Link!";
+      setTimeout(() => (btn.textContent = "🔗 Link"), 2200);
+    });
+  });
+
+  listEl.querySelectorAll(".remove-member-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const uid = btn.dataset.uid;
       const target = roomData.users[uid];
       if (!target || !confirm(`Odebrać dostęp użytkownikowi „${target.name}”?`)) return;
+      delete roomData.users[uid];
+      renderCrewMembersListOnly();
       await dbWritePath(activeRoomId, `users/${uid}`, "DELETE");
       await syncRoomFromCloud(false);
     });
   });
-
-  document.getElementById("add-friend-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const name = document.getElementById("friend-name-input").value.trim();
-    const rawCode = document.getElementById("friend-code-input").value.trim().toUpperCase();
-    const avatar = document.getElementById("friend-avatar-select").value;
-    const codeHash = await sha256Hex("PIN_" + rawCode);
-
-    const duplicate = Object.values(roomData.users).find((u) => u.codeHash === codeHash);
-    if (duplicate) {
-      alert("Ten kod jest już przypisany do innej osoby – wymyśl inny.");
-      return;
-    }
-
-    const uid = "u_" + Date.now();
-    await dbWritePath(activeRoomId, `users/${uid}`, "PUT", {
-      id: uid,
-      name,
-      avatar,
-      role: "member",
-      codePreview: rawCode,
-      codeHash
-    });
-
-    await syncRoomFromCloud(false);
-  });
-
-  document.getElementById("export-backup-btn").addEventListener("click", () => {
-    const blob = new Blob([JSON.stringify(roomData, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `tyskie-bary-ekipa-${new Date().toISOString().slice(0, 10)}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-  });
-
-  document.getElementById("import-backup-btn").addEventListener("click", () => {
-    document.getElementById("import-backup-input").click();
-  });
-}
-
-function buildInviteUrl() {
-  const base = `${location.origin}${location.pathname}`;
-  const extraDb = !CONFIG.FIREBASE_DB_URL && isCloudMode()
-    ? `&db=${encodeURIComponent(getEffectiveDbUrl())}`
-    : "";
-  return `${base}#room=${activeRoomId}${extraDb}`;
 }
 
 function handleImportBackup(e) {
