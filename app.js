@@ -1,484 +1,717 @@
-:root {
-  --bg-dark: #111317;
-  --bg-panel: #1a1d24;
-  --bg-card: #232832;
-  --border: #303744;
-  --accent: #f59e0b;
-  --accent-hover: #d97706;
-  --green: #10b981;
-  --blue: #3b82f6;
-  --text: #f3f4f6;
-  --muted: #9ca3af;
-  --danger: #ef4444;
+// ============================================================================
+// KONFIGURACJA PRYWATNA
+// ============================================================================
+const CONFIG = {
+  // Opcja 1 (szybki start): Wpisz swój kod wprost.
+  // Opcja 2 (publiczny GitHub): Wygeneruj skrót przyciskiem 🔑 w aplikacji,
+  // wklej go do ACCESS_CODE_SHA256, a ACCESS_CODE ustaw na "".
+  ACCESS_CODE: "TYCHY1",
+  ACCESS_CODE_SHA256: "",
+
+  // Środek mapy – Tychy
+  TYCHY_CENTER: [50.1245, 18.9900],
+  DEFAULT_ZOOM: 13
+};
+
+const CATEGORIES = [
+  { key: "cena",        label: "💰 Cena i opłacalność", optional: false },
+  { key: "piwo",        label: "🍺 Dobre piwo / wybór", optional: false },
+  { key: "jedzenie",    label: "🍔 Jedzenie / przekąski", optional: true },
+  { key: "lokalizacja", label: "📍 Lokalizacja i dojazd", optional: false },
+  { key: "klimat",      label: "🎶 Klimat i wystrój",   optional: false }
+];
+
+const STORAGE_KEYS = {
+  SESSION: "tychy_solo_unlocked",
+  OSM_CACHE: "tychy_solo_osm_v1",
+  USER_DATA: "tychy_solo_userdata_v1"
+};
+
+// ============================================================================
+// STAN APLIKACJI
+// ============================================================================
+let map;
+let markersLayer;
+let isUnlocked = false;
+let osmBars = [];
+let userData = {
+  customBars: {}, // { barId: { id, name, address, lat, lng, isCustom: true } }
+  ratings: {},    // { barId: { cena, piwo, jedzenie, lokalizacja, klimat, beerPrice, note, updatedAt } }
+  wishlist: {}    // { barId: true }
+};
+let selectedBarId = null;
+let isAddingBarMode = false;
+let pendingCoords = null;
+
+// ============================================================================
+// INICJALIZACJA
+// ============================================================================
+document.addEventListener("DOMContentLoaded", () => {
+  initMap();
+  bindEvents();
+  restoreSession();
+  loadAllData(false);
+});
+
+function initMap() {
+  map = L.map("map").setView(CONFIG.TYCHY_CENTER, CONFIG.DEFAULT_ZOOM);
+
+  L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    maxZoom: 19,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+  }).addTo(map);
+
+  markersLayer = L.layerGroup().addTo(map);
+
+  map.on("click", (e) => {
+    if (!isAddingBarMode || !isUnlocked) return;
+    pendingCoords = e.latlng;
+    toggleAddMode(false);
+    document.getElementById("new-bar-name").value = "";
+    document.getElementById("new-bar-address").value = "";
+    document.getElementById("add-bar-modal").classList.remove("hidden");
+  });
 }
 
-* {
-  box-sizing: border-box;
-  margin: 0;
-  padding: 0;
+function bindEvents() {
+  // Logowanie jednym kodem
+  document.getElementById("login-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const inputVal = document.getElementById("pin-input").value.trim();
+    const valid = await verifyAccessCode(inputVal);
+
+    if (!valid) {
+      document.getElementById("login-error").classList.remove("hidden");
+      return;
+    }
+
+    document.getElementById("login-error").classList.add("hidden");
+    sessionStorage.setItem(STORAGE_KEYS.SESSION, "1");
+    unlockApp();
+  });
+
+  document.getElementById("logout-btn").addEventListener("click", () => {
+    sessionStorage.removeItem(STORAGE_KEYS.SESSION);
+    isUnlocked = false;
+    document.getElementById("pin-input").value = "";
+    document.getElementById("login-modal").classList.remove("hidden");
+  });
+
+  // Generator skrótu SHA-256 pod publicznego GitHuba
+  document.getElementById("open-hash-btn").addEventListener("click", () => {
+    document.getElementById("hash-pin-input").value = "";
+    document.getElementById("hash-output").classList.add("hidden");
+    document.getElementById("hash-modal").classList.remove("hidden");
+  });
+
+  document.getElementById("close-hash-modal").addEventListener("click", () => {
+    document.getElementById("hash-modal").classList.add("hidden");
+  });
+
+  document.getElementById("hash-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const secret = document.getElementById("hash-pin-input").value.trim();
+    const out = document.getElementById("hash-output");
+    out.classList.remove("hidden");
+
+    if (!window.crypto || !window.crypto.subtle) {
+      out.value = "Otwórz stronę przez HTTPS (np. na GitHub Pages) lub localhost, aby wygenerować skrót SHA-256.";
+      return;
+    }
+
+    const hash = await sha256Hex(secret);
+    out.value = `ACCESS_CODE: "",\nACCESS_CODE_SHA256: "${hash}",`;
+    out.select();
+  });
+
+  // Pasek narzędzi
+  document.getElementById("add-bar-btn").addEventListener("click", () => {
+    toggleAddMode(!isAddingBarMode);
+  });
+
+  document.getElementById("cancel-mode-btn").addEventListener("click", () => {
+    toggleAddMode(false);
+  });
+
+  document.getElementById("refresh-btn").addEventListener("click", () => {
+    loadAllData(true);
+  });
+
+  document.getElementById("locate-btn").addEventListener("click", () => {
+    map.locate({ setView: true, maxZoom: 16 });
+  });
+
+  map.on("locationfound", (e) => {
+    L.circleMarker(e.latlng, {
+      radius: 8,
+      color: "#3b82f6",
+      fillColor: "#60a5fa",
+      fillOpacity: 0.9
+    }).addTo(map).bindPopup("Twoja pozycja").openPopup();
+  });
+
+  // Eksport i import kopii zapasowej (.json)
+  document.getElementById("export-btn").addEventListener("click", exportBackupJson);
+  document.getElementById("import-btn").addEventListener("click", () => {
+    document.getElementById("import-file-input").click();
+  });
+  document.getElementById("import-file-input").addEventListener("change", importBackupJson);
+
+  // Dodawanie własnego baru
+  document.getElementById("cancel-add-bar").addEventListener("click", () => {
+    document.getElementById("add-bar-modal").classList.add("hidden");
+  });
+
+  document.getElementById("add-bar-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (!pendingCoords) return;
+
+    const name = document.getElementById("new-bar-name").value.trim();
+    const address = document.getElementById("new-bar-address").value.trim() || "Tychy (własny punkt)";
+    const id = "custom_" + Date.now();
+
+    userData.customBars[id] = {
+      id,
+      name,
+      address,
+      lat: pendingCoords.lat,
+      lng: pendingCoords.lng,
+      isCustom: true
+    };
+
+    persistUserData();
+    document.getElementById("add-bar-modal").classList.add("hidden");
+    renderAll();
+    openBarDetail(id, true);
+  });
+
+  // Wyszukiwarka i filtry
+  document.getElementById("search-input").addEventListener("input", renderBarList);
+  document.getElementById("filter-select").addEventListener("change", renderBarList);
+  document.getElementById("sort-select").addEventListener("change", renderBarList);
 }
 
-body {
-  font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-  background: var(--bg-dark);
-  color: var(--text);
-  height: 100vh;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.hidden {
-  display: none !important;
-}
-
-/* Nagłówek */
-.topbar {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 10px 16px;
-  background: var(--bg-panel);
-  border-bottom: 1px solid var(--border);
-  gap: 12px;
-  flex-wrap: wrap;
-  z-index: 1000;
-}
-
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.brand-icon {
-  font-size: 1.6rem;
-}
-
-.status-pill {
-  display: inline-block;
-  font-size: 0.72rem;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: var(--bg-card);
-  color: var(--muted);
-  margin-left: 6px;
-  vertical-align: middle;
-}
-
-.topbar-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-/* Przyciski i pola formularzy */
-button, input, select, textarea {
-  font: inherit;
-}
-
-.btn-primary {
-  background: var(--accent);
-  color: #111;
-  font-weight: 600;
-  border: none;
-  padding: 7px 14px;
-  border-radius: 8px;
-  cursor: pointer;
-  transition: background 0.15s;
-}
-
-.btn-primary:hover {
-  background: var(--accent-hover);
-}
-
-.btn-secondary {
-  background: var(--bg-card);
-  color: var(--text);
-  border: 1px solid var(--border);
-  padding: 6px 11px;
-  border-radius: 8px;
-  cursor: pointer;
-  font-size: 0.86rem;
-}
-
-.btn-secondary:hover {
-  border-color: var(--muted);
-}
-
-.btn-secondary.active-wish {
-  border-color: var(--blue);
-  background: rgba(59, 130, 246, 0.18);
-  color: #93c5fd;
-}
-
-.btn-danger {
-  background: rgba(239, 68, 68, 0.14);
-  color: #fca5a5;
-  border: 1px solid rgba(239, 68, 68, 0.4);
-  padding: 6px 11px;
-  border-radius: 8px;
-  cursor: pointer;
-  font-size: 0.84rem;
-}
-
-.btn-danger:hover {
-  background: rgba(239, 68, 68, 0.25);
-}
-
-.full-width {
-  width: 100%;
-}
-
-input, select, textarea {
-  width: 100%;
-  background: var(--bg-dark);
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 9px 12px;
-  outline: none;
-}
-
-input:focus, select:focus, textarea:focus {
-  border-color: var(--accent);
-}
-
-.code-box {
-  font-family: monospace;
-  font-size: 0.78rem;
-  word-break: break-all;
-}
-
-/* Baner dodawania */
-.add-banner {
-  background: #78350f;
-  color: #fef3c7;
-  padding: 8px 16px;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  font-size: 0.9rem;
-}
-
-/* Układ główny */
-.layout {
-  display: flex;
-  flex: 1;
-  min-height: 0;
-}
-
-.sidebar {
-  width: 400px;
-  max-width: 100%;
-  background: var(--bg-panel);
-  border-right: 1px solid var(--border);
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-}
-
-#list-view {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-}
-
-.filters {
-  padding: 12px;
-  border-bottom: 1px solid var(--border);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.filter-row {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-
-.bar-list {
-  flex: 1;
-  overflow-y: auto;
-  padding: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.bar-card {
-  background: var(--bg-card);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 12px;
-  cursor: pointer;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 10px;
-  transition: border-color 0.15s;
-}
-
-.bar-card:hover {
-  border-color: var(--accent);
-}
-
-.bar-card h3 {
-  font-size: 0.96rem;
-  margin-bottom: 3px;
-}
-
-.bar-meta {
-  font-size: 0.8rem;
-  color: var(--muted);
-}
-
-.score-badge {
-  min-width: 58px;
-  text-align: center;
-  padding: 6px 8px;
-  border-radius: 8px;
-  font-weight: 700;
-  font-size: 0.9rem;
-  background: var(--bg-dark);
-  border: 1px solid var(--border);
-}
-
-.score-badge.high {
-  background: rgba(16, 185, 129, 0.15);
-  color: #34d399;
-  border-color: rgba(16, 185, 129, 0.4);
-}
-
-.score-badge.mid {
-  background: rgba(245, 158, 11, 0.15);
-  color: #fbbf24;
-  border-color: rgba(245, 158, 11, 0.4);
-}
-
-.score-badge.wish {
-  background: rgba(59, 130, 246, 0.15);
-  color: #93c5fd;
-  border-color: rgba(59, 130, 246, 0.4);
-}
-
-/* Widok szczegółów baru */
-.detail-view {
-  flex: 1;
-  overflow-y: auto;
-  padding: 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.detail-top-actions {
-  display: flex;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.detail-header h2 {
-  font-size: 1.25rem;
-  margin-top: 10px;
-}
-
-.summary-box {
-  background: var(--bg-card);
-  border-radius: 10px;
-  padding: 12px;
-  border: 1px solid var(--border);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.cat-row {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  font-size: 0.84rem;
-}
-
-.cat-row-top {
-  display: flex;
-  justify-content: space-between;
-}
-
-.progress-track {
-  height: 6px;
-  background: var(--bg-dark);
-  border-radius: 999px;
-  overflow: hidden;
-}
-
-.progress-fill {
-  height: 100%;
-  background: var(--accent);
-  border-radius: 999px;
-}
-
-/* Formularz oceny */
-.rating-box {
-  background: var(--bg-card);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
-.rate-field {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  font-size: 0.86rem;
-}
-
-.star-buttons {
-  display: flex;
-  gap: 5px;
-  flex-wrap: wrap;
-}
-
-.star-btn {
-  flex: 1;
-  min-width: 40px;
-  padding: 6px 4px;
-  background: var(--bg-dark);
-  color: var(--muted);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  cursor: pointer;
-  font-weight: 600;
-  font-size: 0.82rem;
-}
-
-.star-btn.active {
-  background: var(--accent);
-  color: #111;
-  border-color: var(--accent);
-}
-
-/* Mapa i znaczniki */
-.map-wrapper {
-  flex: 1;
-  position: relative;
-}
-
-#map {
-  width: 100%;
-  height: 100%;
-}
-
-.map-pin {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 3px 7px;
-  border-radius: 999px;
-  font-weight: 700;
-  font-size: 0.78rem;
-  background: #1f2937;
-  color: #e5e7eb;
-  border: 2px solid #6b7280;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.5);
-  white-space: nowrap;
-}
-
-.map-pin.rated-high {
-  background: #065f46;
-  color: #ecfdf5;
-  border-color: #34d399;
-}
-
-.map-pin.rated-mid {
-  background: #78350f;
-  color: #fef3c7;
-  border-color: #fbbf24;
-}
-
-.map-pin.wish-pin {
-  background: #1e3a8a;
-  color: #dbeafe;
-  border-color: #60a5fa;
-}
-
-/* Modale */
-.modal-backdrop {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.82);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
-  z-index: 2000;
-}
-
-.modal-card {
-  background: var(--bg-panel);
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  padding: 24px;
-  width: 100%;
-  max-width: 390px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  text-align: center;
-}
-
-.modal-card form {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  text-align: left;
-}
-
-.modal-card label {
-  font-size: 0.83rem;
-  color: var(--muted);
-}
-
-.modal-actions {
-  display: flex;
-  gap: 8px;
-  justify-content: flex-end;
-  margin-top: 4px;
-}
-
-.logo-big {
-  font-size: 2.6rem;
-}
-
-.muted {
-  color: var(--muted);
-  font-size: 0.86rem;
-  line-height: 1.4;
-}
-
-.error-msg {
-  color: var(--danger);
-  font-size: 0.83rem;
-}
-
-/* Widok mobilny */
-@media (max-width: 768px) {
-  .layout {
-    flex-direction: column-reverse;
+// ============================================================================
+// AUTORYZACJA KODEM
+// ============================================================================
+function restoreSession() {
+  if (sessionStorage.getItem(STORAGE_KEYS.SESSION) === "1") {
+    unlockApp();
   }
-  .sidebar {
-    width: 100%;
-    height: 55vh;
-    border-right: none;
-    border-top: 1px solid var(--border);
+}
+
+function unlockApp() {
+  isUnlocked = true;
+  document.getElementById("login-modal").classList.add("hidden");
+}
+
+async function verifyAccessCode(input) {
+  if (CONFIG.ACCESS_CODE_SHA256 && window.crypto && window.crypto.subtle) {
+    const hashedInput = await sha256Hex(input);
+    return hashedInput === CONFIG.ACCESS_CODE_SHA256.toLowerCase();
   }
-  .map-wrapper {
-    height: 45vh;
+  return input === CONFIG.ACCESS_CODE;
+}
+
+async function sha256Hex(text) {
+  const bytes = new TextEncoder().encode(text);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function toggleAddMode(active) {
+  isAddingBarMode = active;
+  document.getElementById("add-mode-banner").classList.toggle("hidden", !active);
+  document.getElementById("map").style.cursor = active ? "crosshair" : "";
+}
+
+// ============================================================================
+// DANE LOKALNE + POBIERANIE BARÓW Z OPENSTREETMAP (TYCHY)
+// ============================================================================
+async function loadAllData(forceOsmRefresh) {
+  updateStatus("Wczytywanie...");
+
+  // Wczytaj prywatne dane użytkownika z przeglądarki
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEYS.USER_DATA) || "{}");
+    userData = {
+      customBars: saved.customBars || {},
+      ratings: saved.ratings || {},
+      wishlist: saved.wishlist || {}
+    };
+  } catch (_) {
+    userData = { customBars: {}, ratings: {}, wishlist: {} };
   }
+
+  // Wczytaj zapisaną listę barów OSM z cache
+  const cachedOsm = localStorage.getItem(STORAGE_KEYS.OSM_CACHE);
+  if (cachedOsm && !forceOsmRefresh) {
+    try {
+      osmBars = JSON.parse(cachedOsm);
+    } catch (_) {
+      osmBars = [];
+    }
+  }
+
+  renderAll();
+
+  if (osmBars.length === 0 || forceOsmRefresh) {
+    updateStatus("Pobieranie barów w Tychach...");
+    await fetchTychyBarsFromOSM();
+    renderAll();
+  }
+
+  refreshHeaderStats();
+}
+
+function persistUserData() {
+  localStorage.setItem(STORAGE_KEYS.USER_DATA, JSON.stringify(userData));
+  refreshHeaderStats();
+}
+
+function refreshHeaderStats() {
+  const allCount = getAllBars().length;
+  const ratedCount = Object.keys(userData.ratings).length;
+  updateStatus(`Oceniono: ${ratedCount} / ${allCount} lokali`);
+}
+
+async function fetchTychyBarsFromOSM() {
+  const query = `
+    [out:json][timeout:20];
+    (
+      node["amenity"~"^(bar|pub|biergarten)$"](50.080,18.930,50.168,19.060);
+      way["amenity"~"^(bar|pub|biergarten)$"](50.080,18.930,50.168,19.060);
+      node["craft"="brewery"](50.080,18.930,50.168,19.060);
+      way["craft"="brewery"](50.080,18.930,50.168,19.060);
+    );
+    out center;
+  `;
+
+  const endpoints = [
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter"
+  ];
+
+  for (const url of endpoints) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
+
+      const res = await fetch(url, {
+        method: "POST",
+        body: "data=" + encodeURIComponent(query),
+        signal: controller.signal
+      });
+      clearTimeout(timer);
+
+      if (!res.ok) continue;
+      const data = await res.json();
+
+      const parsed = [];
+      const seen = new Set();
+
+      for (const el of data.elements || []) {
+        if (!el.tags || !el.tags.name) continue;
+        const lat = el.lat || (el.center && el.center.lat);
+        const lng = el.lon || (el.center && el.center.lon);
+        if (!lat || !lng) continue;
+
+        const key = `${el.tags.name.toLowerCase()}_${lat.toFixed(3)}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+
+        const street = [el.tags["addr:street"], el.tags["addr:housenumber"]]
+          .filter(Boolean)
+          .join(" ");
+
+        parsed.push({
+          id: `osm_${el.type}_${el.id}`,
+          name: el.tags.name,
+          address: street || "Tychy",
+          lat,
+          lng,
+          isCustom: false
+        });
+      }
+
+      if (parsed.length > 0) {
+        osmBars = parsed;
+        localStorage.setItem(STORAGE_KEYS.OSM_CACHE, JSON.stringify(parsed));
+        return;
+      }
+    } catch (_) {
+      // Przejdź do zapasowego serwera Overpass
+    }
+  }
+}
+
+// ============================================================================
+// KOPIA ZAPASOWA (EKSPORT / IMPORT JSON)
+// ============================================================================
+function exportBackupJson() {
+  const payload = {
+    exportedAt: new Date().toISOString(),
+    app: "MojeTyskieBary",
+    userData
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `tyskie-bary-kopia-${new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+function importBackupJson(e) {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+
+  const reader = new FileReader();
+  reader.onload = () => {
+    try {
+      const parsed = JSON.parse(reader.result);
+      const incoming = parsed.userData || parsed;
+      userData = {
+        customBars: incoming.customBars || {},
+        ratings: incoming.ratings || {},
+        wishlist: incoming.wishlist || {}
+      };
+      persistUserData();
+      renderAll();
+      alert("Kopia zapasowa została pomyślnie wgrana.");
+    } catch (_) {
+      alert("Nieprawidłowy plik kopii zapasowej JSON.");
+    }
+    e.target.value = "";
+  };
+  reader.readAsText(file);
+}
+
+// ============================================================================
+// PRZELICZANIE OCEN I RENDEROWANIE
+// ============================================================================
+function getAllBars() {
+  const merged = [...osmBars, ...Object.values(userData.customBars)];
+  return merged.map((bar) => {
+    const myRating = userData.ratings[bar.id] || null;
+    const isWish = Boolean(userData.wishlist[bar.id]);
+    const overall = computeSingleOverall(myRating);
+    return { ...bar, myRating, isWish, overall };
+  });
+}
+
+function computeSingleOverall(ratingObj) {
+  if (!ratingObj) return 0;
+  const vals = CATEGORIES
+    .map((c) => Number(ratingObj[c.key] || 0))
+    .filter((v) => v > 0);
+  return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : 0;
+}
+
+function renderAll() {
+  renderMarkers();
+  renderBarList();
+  if (selectedBarId) {
+    openBarDetail(selectedBarId, false);
+  }
+}
+
+function renderMarkers() {
+  markersLayer.clearLayers();
+  const bars = getAllBars();
+
+  bars.forEach((bar) => {
+    let pinClass = "map-pin";
+    let label = "🍺 ?";
+
+    if (bar.myRating) {
+      pinClass += bar.overall >= 4.0 ? " rated-high" : " rated-mid";
+      label = `🍺 ${bar.overall.toFixed(1)}`;
+    } else if (bar.isWish) {
+      pinClass += " wish-pin";
+      label = "📌 Cel";
+    }
+
+    const icon = L.divIcon({
+      className: "",
+      html: `<div class="${pinClass}">${label}</div>`,
+      iconSize: [60, 26],
+      iconAnchor: [30, 13]
+    });
+
+    const marker = L.marker([bar.lat, bar.lng], { icon });
+    marker.on("click", () => openBarDetail(bar.id, true));
+    marker.bindTooltip(escapeHtml(bar.name), { direction: "top", offset: [0, -10] });
+    markersLayer.addLayer(marker);
+  });
+}
+
+function renderBarList() {
+  const query = document.getElementById("search-input").value.trim().toLowerCase();
+  const filterVal = document.getElementById("filter-select").value;
+  const sortVal = document.getElementById("sort-select").value;
+
+  const bars = getAllBars().filter((b) => {
+    if (query && !b.name.toLowerCase().includes(query) && !b.address.toLowerCase().includes(query)) {
+      return false;
+    }
+    if (filterVal === "rated" && !b.myRating) return false;
+    if (filterVal === "wishlist" && !b.isWish) return false;
+    if (filterVal === "unrated" && b.myRating) return false;
+    return true;
+  });
+
+  bars.sort((a, b) => {
+    if (sortVal === "name") return a.name.localeCompare(b.name, "pl");
+    if (sortVal === "overall") return b.overall - a.overall || Number(b.isWish) - Number(a.isWish);
+    const valA = a.myRating ? Number(a.myRating[sortVal] || 0) : 0;
+    const valB = b.myRating ? Number(b.myRating[sortVal] || 0) : 0;
+    return valB - valA || b.overall - a.overall;
+  });
+
+  const listEl = document.getElementById("bar-list");
+  if (bars.length === 0) {
+    listEl.innerHTML = `<p class="muted" style="padding:12px;">Brak lokali spełniających wybrane filtry.</p>`;
+    return;
+  }
+
+  listEl.innerHTML = bars.map((bar) => {
+    let badgeClass = "score-badge";
+    let badgeText = "Brak";
+
+    if (bar.myRating) {
+      badgeClass += bar.overall >= 4.0 ? " high" : " mid";
+      badgeText = `★ ${bar.overall.toFixed(1)}`;
+    } else if (bar.isWish) {
+      badgeClass += " wish";
+      badgeText = "📌 Cel";
+    }
+
+    const priceInfo = bar.myRating && bar.myRating.beerPrice
+      ? ` • 🍺 ${escapeHtml(bar.myRating.beerPrice)} zł`
+      : "";
+
+    return `
+      <div class="bar-card" data-id="${escapeHtml(bar.id)}">
+        <div>
+          <h3>${escapeHtml(bar.name)}</h3>
+          <div class="bar-meta">
+            ${escapeHtml(bar.address)}${priceInfo}
+          </div>
+        </div>
+        <div class="${badgeClass}">${badgeText}</div>
+      </div>
+    `;
+  }).join("");
+
+  listEl.querySelectorAll(".bar-card").forEach((card) => {
+    card.addEventListener("click", () => openBarDetail(card.dataset.id, true));
+  });
+}
+
+// ============================================================================
+// SZCZEGÓŁY BARU I FORMULARZ PRYWATNEJ OCENY
+// ============================================================================
+function openBarDetail(barId, flyToMarker = false) {
+  const bar = getAllBars().find((b) => b.id === barId);
+  if (!bar) {
+    selectedBarId = null;
+    document.getElementById("detail-view").classList.add("hidden");
+    document.getElementById("list-view").classList.remove("hidden");
+    return;
+  }
+
+  selectedBarId = barId;
+  if (flyToMarker) {
+    map.flyTo([bar.lat, bar.lng], 16, { duration: 0.6 });
+  }
+
+  document.getElementById("list-view").classList.add("hidden");
+  const detailEl = document.getElementById("detail-view");
+  detailEl.classList.remove("hidden");
+
+  const current = bar.myRating || {
+    cena: 4,
+    piwo: 4,
+    jedzenie: 0,
+    lokalizacja: 4,
+    klimat: 4,
+    beerPrice: "",
+    note: ""
+  };
+
+  const gmapsUrl = `https://www.google.com/maps/search/?api=1&query=${bar.lat},${bar.lng}`;
+
+  detailEl.innerHTML = `
+    <div class="detail-header">
+      <div class="detail-top-actions">
+        <button id="back-to-list" class="btn-secondary">← Lista barów</button>
+        <div style="display:flex; gap:6px;">
+          <button id="wishlist-toggle-btn" class="btn-secondary ${bar.isWish ? "active-wish" : ""}">
+            ${bar.isWish ? "📌 Na liście celów" : "📌 Chcę odwiedzić"}
+          </button>
+          ${bar.isCustom ? `<button id="delete-bar-btn" class="btn-danger" title="Usuń ten bar">🗑️</button>` : ""}
+        </div>
+      </div>
+      <h2>${escapeHtml(bar.name)}</h2>
+      <p class="muted">
+        ${escapeHtml(bar.address)} •
+        <a href="${gmapsUrl}" target="_blank" rel="noopener" style="color: var(--accent);">Google Maps ↗</a>
+      </p>
+    </div>
+
+    ${bar.myRating ? `
+      <div class="summary-box">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <strong>Moja ocena (${escapeHtml(bar.myRating.updatedAt || "zapisano")})</strong>
+          <strong style="color:var(--accent); font-size:1.15rem;">★ ${bar.overall.toFixed(2)} / 5</strong>
+        </div>
+        ${bar.myRating.beerPrice ? `<div class="muted">Zapisana cena piwa 0,5 l: <strong>${escapeHtml(bar.myRating.beerPrice)} zł</strong></div>` : ""}
+        ${CATEGORIES.map((c) => {
+          const val = Number(bar.myRating[c.key] || 0);
+          const pct = val ? Math.round((val / 5) * 100) : 0;
+          return `
+            <div class="cat-row">
+              <div class="cat-row-top">
+                <span>${c.label}</span>
+                <strong>${val ? val + " / 5" : "—"}</strong>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill" style="width:${pct}%"></div>
+              </div>
+            </div>
+          `;
+        }).join("")}
+      </div>
+    ` : ""}
+
+    <form id="rate-bar-form" class="rating-box">
+      <strong>${bar.myRating ? "Edytuj swoją ocenę" : "Oceń ten lokal"}</strong>
+      ${CATEGORIES.map((c) => renderStarSelector(c, current[c.key])).join("")}
+
+      <div class="rate-field">
+        <span>🍺 Cena za 0,5 l lanego piwa w zł (opcjonalnie)</span>
+        <input
+          type="number"
+          step="0.5"
+          min="0"
+          id="beer-price-input"
+          placeholder="np. 14"
+          value="${escapeHtml(current.beerPrice || "")}"
+        />
+      </div>
+
+      <div class="rate-field">
+        <span>📝 Moja prywatna notatka</span>
+        <textarea id="rate-note" rows="3" placeholder="np. Dobre Tyskie z tanka, spokojnie w tygodniu, płatność kartą bez problemu">${escapeHtml(current.note || "")}</textarea>
+      </div>
+
+      <button type="submit" class="btn-primary full-width">Zapisz ocenę</button>
+      ${bar.myRating ? `<button type="button" id="clear-rating-btn" class="btn-danger full-width">Usuń moją ocenę lokalu</button>` : ""}
+    </form>
+  `;
+
+  document.getElementById("back-to-list").addEventListener("click", () => {
+    selectedBarId = null;
+    detailEl.classList.add("hidden");
+    document.getElementById("list-view").classList.remove("hidden");
+  });
+
+  document.getElementById("wishlist-toggle-btn").addEventListener("click", () => {
+    if (userData.wishlist[bar.id]) {
+      delete userData.wishlist[bar.id];
+    } else {
+      userData.wishlist[bar.id] = true;
+    }
+    persistUserData();
+    renderAll();
+  });
+
+  if (bar.isCustom) {
+    document.getElementById("delete-bar-btn").addEventListener("click", () => {
+      if (!confirm(`Usunąć ręcznie dodany lokal „${bar.name}”?`)) return;
+      delete userData.customBars[bar.id];
+      delete userData.ratings[bar.id];
+      delete userData.wishlist[bar.id];
+      selectedBarId = null;
+      persistUserData();
+      renderAll();
+    });
+  }
+
+  const clearBtn = document.getElementById("clear-rating-btn");
+  if (clearBtn) {
+    clearBtn.addEventListener("click", () => {
+      delete userData.ratings[bar.id];
+      persistUserData();
+      renderAll();
+    });
+  }
+
+  detailEl.querySelectorAll(".star-buttons").forEach((group) => {
+    group.querySelectorAll(".star-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        group.querySelectorAll(".star-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        group.dataset.value = btn.dataset.val;
+      });
+    });
+  });
+
+  document.getElementById("rate-bar-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+
+    const payload = {
+      beerPrice: document.getElementById("beer-price-input").value.trim(),
+      note: document.getElementById("rate-note").value.trim(),
+      updatedAt: new Date().toLocaleDateString("pl-PL")
+    };
+
+    CATEGORIES.forEach((c) => {
+      const group = detailEl.querySelector(`.star-buttons[data-cat="${c.key}"]`);
+      payload[c.key] = Number(group.dataset.value || 0);
+    });
+
+    userData.ratings[bar.id] = payload;
+    delete userData.wishlist[bar.id]; // Po ocenieniu automatycznie zdejmij z listy „Chcę odwiedzić”
+    persistUserData();
+    renderAll();
+  });
+}
+
+function renderStarSelector(cat, currentVal) {
+  const val = Number(currentVal ?? (cat.optional ? 0 : 4));
+  const options = cat.optional ? [0, 1, 2, 3, 4, 5] : [1, 2, 3, 4, 5];
+
+  return `
+    <div class="rate-field">
+      <span>${cat.label}</span>
+      <div class="star-buttons" data-cat="${cat.key}" data-value="${val}">
+        ${options.map((num) => `
+          <button type="button" class="star-btn ${val === num ? "active" : ""}" data-val="${num}">
+            ${num === 0 ? "Brak" : num + " ★"}
+          </button>
+        `).join("")}
+      </div>
+    </div>
+  `;
+}
+
+// ============================================================================
+// FUNKCJE POMOCNICZE
+// ============================================================================
+function updateStatus(text) {
+  document.getElementById("sync-status").textContent = text;
+}
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
 }
