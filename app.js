@@ -1,13 +1,14 @@
 // ============================================================================
-// KONFIGURACJA (WKLEJ TUTAJ SWÓJ ADRES DARMOWEJ BAZY FIREBASE SPARK)
+// KONFIGURACJA (ADRES TWOJEJ BAZY FIREBASE JEST JUŻ WPISANY NA STAŁE)
 // ============================================================================
 const CONFIG = {
-  // Wklej tutaj na stałe swój adres URL z Firebase Realtime Database (bez ukośnika na końcu),
-  // np. "https://tyskie-bary-default-rtdb.europe-west1.firebasedatabase.app"
   FIREBASE_DB_URL: "https://tyskie-bary-default-rtdb.europe-west1.firebasedatabase.app",
 
   TYCHY_CENTER: [50.1235, 18.9885],
-  DEFAULT_ZOOM: 13
+  DEFAULT_ZOOM: 13,
+
+  MIN_BEER_PRICE: 5,
+  MAX_BEER_PRICE: 60
 };
 
 const DEFAULT_HUB_KEY = "_default_hub";
@@ -88,11 +89,16 @@ const STARTER_TYCHY_BARS = {
   }
 };
 
+// Czarna lista jadłodajni, barów mlecznych, kebabów i sieciówek (ma zawsze priorytet nad słowem "bar"!)
 const DAYTIME_OR_FASTFOOD_RE =
-  /\b(mleczn\w*|stołówk\w*|stolowk\w*|obiad\w*\s+domow\w*|cukierni\w*|piekarni\w*|lodziarni\w*|kawiarni\w*|herbaciarni\w*|mcdonald\w*|kfc|burger\s+king|subway|max\s+premium|starbucks|costa\s+coffee|żabka|zabka|apteka|sklep|hotel\b)\b/i;
+  /\b(mleczn\w*|stołówk\w*|stolowk\w*|jadłodajni\w*|jadlodajni\w*|obiad\w*\s+domow\w*|kuchni\w*\s+domow\w*|kebab\w*|kebap\w*|gyros\w*|shoarm\w*|cukierni\w*|piekarni\w*|lodziarni\w*|kawiarni\w*|herbaciarni\w*|mcdonald\w*|kfc|burger\s+king|subway|max\s+premium|starbucks|costa\s+coffee|żabka|zabka|apteka|sklep|hotel\b)\b/i;
+
+// Jednoznaczne słowa kluczowe prawdziwego pubu/browaru (bez wieloznacznego słowa "bar")
+const DEFINITE_PUB_OVERRIDE_RE =
+  /\b(pub|browar|piwiarni\w*|wielokran|multitap|taproom|drink\s*bar|shot\s*bar|koktajl\w*|cocktail\w*|winiarni\w*|klub\s+muzyczny|kręgielni\w*|kregielni\w*|bilard\w*)\b/i;
 
 const STRICT_BAR_CAT_RE =
-  /\b(pub|bar|browar|piwiarni\w*|wielokran|taproom|klub|kręgielni\w*|kregielni\w*|bilard\w*|koktajl\w*|cocktail\w*|winiarni\w*|ogródek|ogrodek)\b/i;
+  /\b(pub|bar|browar|piwiarni\w*|wielokran|multitap|taproom|klub|kręgielni\w*|kregielni\w*|bilard\w*|koktajl\w*|cocktail\w*|winiarni\w*|ogródek|ogrodek)\b/i;
 
 const AVATARS = ["🍺", "🍻", "🥃", "🍹", "🥨", "🎯", "🎸", "🔥", "🦊", "😎"];
 
@@ -100,10 +106,10 @@ const STORAGE_KEYS = {
   DB_URL: "tychy_crew_db_url",
   LAST_ROOM: "tychy_crew_last_room_id",
   SESSION: "tychy_crew_session_v5",
-  LOCAL_ROOMS: "tychy_crew_local_rooms_v5"
+  LOCAL_ROOMS: "tychy_crew_local_rooms_v5",
+  ADMIN_VAULT: "tychy_admin_codes_vault_v9"
 };
 
-// Bezpieczna pamięć (działa również w przeglądarkach wewnątrz Messengera/Instagrama i w trybie prywatnym)
 const memoryFallbackStorage = {};
 
 function safeStorageGet(key) {
@@ -119,18 +125,40 @@ function safeStorageSet(key, value) {
   memoryFallbackStorage[key] = String(value);
   try {
     localStorage.setItem(key, String(value));
-  } catch (_) {
-    // Kontynuuj z pamięcią podręczną sesji
-  }
+  } catch (_) {}
 }
 
 function safeStorageRemove(key) {
   delete memoryFallbackStorage[key];
   try {
     localStorage.removeItem(key);
+  } catch (_) {}
+}
+
+// Prywatny sejf kodów wyłącznie w przeglądarce Admina (w Firebase nie przechowujemy jawnych kodów PIN)
+function saveCodeInAdminVault(roomId, userId, rawCode) {
+  if (!roomId || !userId || !rawCode) return;
+  try {
+    const vault = JSON.parse(safeStorageGet(STORAGE_KEYS.ADMIN_VAULT) || "{}");
+    if (!vault[roomId]) vault[roomId] = {};
+    vault[roomId][userId] = cleanUserCode(rawCode);
+    safeStorageSet(STORAGE_KEYS.ADMIN_VAULT, JSON.stringify(vault));
+  } catch (_) {}
+}
+
+function getCodeFromAdminVault(roomId, userId) {
+  try {
+    const vault = JSON.parse(safeStorageGet(STORAGE_KEYS.ADMIN_VAULT) || "{}");
+    return (vault[roomId] && vault[roomId][userId]) || "";
   } catch (_) {
-    // Ignoruj
+    return "";
   }
+}
+
+function formatZl(num) {
+  const n = Number(num);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  return `${Number(n.toFixed(2))} zł`;
 }
 
 // ============================================================================
@@ -141,6 +169,7 @@ let markersLayer;
 let runtimeDbUrl = "";
 let activeRoomId = "";
 let pendingInviteCode = "";
+let pendingInviteToken = "";
 let currentUser = null;
 let roomData = {
   meta: {},
@@ -160,7 +189,6 @@ let movingBarId = null;
 let syncIntervalId = null;
 let googleImportCandidates = [];
 
-// Ochrona przed nadpisywaniem świeżo zapisanych zmian przez starsze zapytania w tle
 let mutationVersion = 0;
 let crewShellRenderedForKey = "";
 
@@ -178,8 +206,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   bindEvents();
   checkDbSetupUI();
 
-  // Jeśli w linku zaproszenia jest kod użytkownika (?code=...), zaloguj go od razu!
-  if (pendingInviteCode) {
+  if (pendingInviteToken) {
+    await executeInviteTokenLogin(pendingInviteToken);
+  } else if (pendingInviteCode) {
     document.getElementById("login-code-input").value = pendingInviteCode;
     await executeCodeLogin(pendingInviteCode, true);
   } else {
@@ -187,11 +216,12 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 });
 
-// Obsługa wklejenia linku z #hash do już otwartej karty
 window.addEventListener("hashchange", async () => {
   parseInviteParamsFromUrl();
   checkDbSetupUI();
-  if (pendingInviteCode) {
+  if (pendingInviteToken) {
+    await executeInviteTokenLogin(pendingInviteToken);
+  } else if (pendingInviteCode) {
     document.getElementById("login-code-input").value = pendingInviteCode;
     await executeCodeLogin(pendingInviteCode, true);
   }
@@ -263,7 +293,6 @@ function injectExtraStyles() {
   document.head.appendChild(style);
 }
 
-// Odczytuje parametry zaproszenia zarówno z ?query (odporne na Messenger/WhatsApp), jak i ze starego #hash
 function parseInviteParamsFromUrl() {
   const searchParams = new URLSearchParams(window.location.search || "");
   const hashRaw = window.location.hash && window.location.hash.length > 1
@@ -274,6 +303,7 @@ function parseInviteParamsFromUrl() {
   const invitedDb = (searchParams.get("db") || hashParams.get("db") || "").trim();
   const invitedRoom = (searchParams.get("room") || hashParams.get("room") || "").trim();
   const invitedCode = (searchParams.get("code") || hashParams.get("code") || "").trim();
+  const invitedToken = (searchParams.get("inv") || hashParams.get("inv") || "").trim();
 
   if (invitedDb && /^https:\/\//i.test(invitedDb)) {
     runtimeDbUrl = invitedDb.replace(/\/+$/, "");
@@ -294,9 +324,8 @@ function parseInviteParamsFromUrl() {
     }
   }
 
-  if (invitedCode) {
-    pendingInviteCode = cleanUserCode(invitedCode);
-  }
+  if (invitedCode) pendingInviteCode = cleanUserCode(invitedCode);
+  if (invitedToken) pendingInviteToken = invitedToken.toLowerCase();
 }
 
 function cleanUserCode(raw) {
@@ -332,9 +361,7 @@ async function copyTextSafe(text) {
       await navigator.clipboard.writeText(text);
       return true;
     }
-  } catch (_) {
-    // Przejdź do metody awaryjnej
-  }
+  } catch (_) {}
   const ta = document.createElement("textarea");
   ta.value = text;
   ta.style.cssText = "position:fixed; left:-9999px; top:0;";
@@ -343,15 +370,13 @@ async function copyTextSafe(text) {
   ta.select();
   try {
     document.execCommand("copy");
-  } catch (_) {
-    // Ignoruj
-  }
+  } catch (_) {}
   ta.remove();
   return true;
 }
 
 // ============================================================================
-// KOMUNIKACJA Z BAZĄ (BEZ CACHE PRZEGLĄDARKI + WSKAŹNIK DOMYŚLNEGO POKOJU)
+// KOMUNIKACJA Z BAZĄ FIREBASE (BEZ CACHE PRZEGLĄDARKI)
 // ============================================================================
 function normalizeRoomPayload(data) {
   if (!data || typeof data !== "object") return null;
@@ -375,12 +400,8 @@ async function dbReadRoom(roomId) {
   if (!roomId) return null;
 
   if (isCloudMode()) {
-    // Parametr _t oraz cache: "no-store" gwarantują świeży odczyt dodanych użytkowników z Firebase
     const url = `${getEffectiveDbUrl()}/rooms/${roomId}.json?_t=${Date.now()}`;
-    const res = await fetch(url, {
-      method: "GET",
-      cache: "no-store"
-    });
+    const res = await fetch(url, { method: "GET", cache: "no-store" });
     if (!res.ok) throw new Error(`Błąd bazy (${res.status}) – sprawdź Reguły Firebase`);
     const raw = await res.json();
     if (roomId === DEFAULT_HUB_KEY) return raw;
@@ -433,7 +454,6 @@ async function dbWritePath(roomId, subPath, method, payload) {
   safeStorageSet(STORAGE_KEYS.LOCAL_ROOMS, JSON.stringify(allLocal));
 }
 
-// Zapisuje wskaźnik domyślnego pokoju pod /rooms/_default_hub, dzięki czemu znajomi logują się samym kodem nawet bez ?room= w adresie
 async function registerDefaultHubRoom(roomId) {
   if (!roomId || roomId === DEFAULT_HUB_KEY) return;
   try {
@@ -441,8 +461,33 @@ async function registerDefaultHubRoom(roomId) {
       roomId,
       updatedAt: new Date().toISOString()
     });
-  } catch (_) {
-    // Opcjonalne ułatwienie – brak wpływu w razie błędu
+  } catch (_) {}
+}
+
+// Automatyczna migracja starszych jawnych kodów z Firebase do prywatnego sejfu Admina
+async function sanitizeLegacyPlaintextCodesInDb() {
+  if (!currentUser || currentUser.role !== "admin" || !activeRoomId) return;
+  for (const u of Object.values(roomData.users || {})) {
+    const updates = {};
+    let needsUpdate = false;
+
+    if (!u.inviteToken && u.codeHash) {
+      updates.inviteToken = (await sha256Hex("INV_" + u.codeHash)).slice(0, 32);
+      u.inviteToken = updates.inviteToken;
+      needsUpdate = true;
+    }
+
+    if (u.codePreview) {
+      if (u.role !== "admin") {
+        saveCodeInAdminVault(activeRoomId, u.id, u.codePreview);
+      }
+      delete u.codePreview;
+      await dbWritePath(activeRoomId, `users/${u.id}/codePreview`, "DELETE");
+    }
+
+    if (needsUpdate) {
+      await dbWritePath(activeRoomId, `users/${u.id}`, "PATCH", updates);
+    }
   }
 }
 
@@ -450,24 +495,19 @@ async function resolveRoomIdForLogin() {
   const manualSecretEl = document.getElementById("login-room-input");
   const manualSecret = manualSecretEl ? manualSecretEl.value.trim().toUpperCase() : "";
 
-  // 1. Jeśli użytkownik ręcznie wpisał hasło pokoju
   if (manualSecret) {
     return await sha256Hex("ROOM_" + manualSecret);
   }
-
-  // 2. Jeśli pokój pochodzi z linku zaproszenia lub poprzedniego wejścia
   if (activeRoomId && /^[a-f0-9]{64}$/i.test(activeRoomId)) {
     return activeRoomId;
   }
 
-  // 3. Pobierz automatycznie domyślny pokój ekipy z bazy Firebase (_default_hub)
   const hub = await dbReadRoom(DEFAULT_HUB_KEY);
   if (hub && hub.roomId && /^[a-f0-9]{64}$/i.test(hub.roomId)) {
     activeRoomId = hub.roomId;
     safeStorageSet(STORAGE_KEYS.LAST_ROOM, activeRoomId);
     return activeRoomId;
   }
-
   return "";
 }
 
@@ -478,8 +518,6 @@ async function syncRoomFromCloud(silent = false) {
 
   try {
     const data = await dbReadRoom(activeRoomId);
-
-    // Jeśli w trakcie pobierania wykonano nowy zapis (np. dodano znajomego), odrzuć starszą odpowiedź
     if (versionBeforeFetch !== mutationVersion) return;
 
     if (!data || !data.users || !data.users[currentUser.id]) {
@@ -500,8 +538,38 @@ async function syncRoomFromCloud(silent = false) {
 }
 
 // ============================================================================
-// LOGOWANIE KODEM, AUTO-LOGOWANIE Z ZAPROSZENIA I SESJA
+// LOGOWANIE KODEM, TOKENEM ZAPROSZENIA I OBSŁUGA SESJI
 // ============================================================================
+async function executeInviteTokenLogin(invToken) {
+  const errEl = document.getElementById("login-error");
+  errEl.classList.add("hidden");
+
+  try {
+    const roomIdToUse = await resolveRoomIdForLogin();
+    if (!roomIdToUse) return;
+    const data = await dbReadRoom(roomIdToUse);
+    if (!data || !data.users) return;
+
+    const matchedUser = Object.values(data.users).find(
+      (u) => u.inviteToken && u.inviteToken.toLowerCase() === invToken.toLowerCase()
+    );
+
+    if (!matchedUser) {
+      errEl.textContent = "Link zaproszenia wygasł lub kod został zmieniony przez Admina.";
+      errEl.classList.remove("hidden");
+      return;
+    }
+
+    activeRoomId = roomIdToUse;
+    pendingInviteToken = "";
+    cleanUrlAfterInviteLogin(activeRoomId);
+    finishLogin(matchedUser, data);
+  } catch (err) {
+    errEl.textContent = err.message || "Błąd logowania z zaproszenia.";
+    errEl.classList.remove("hidden");
+  }
+}
+
 async function executeCodeLogin(rawCodeInput, isAutoInvite = false) {
   const errEl = document.getElementById("login-error");
   const submitBtn = document.getElementById("login-submit-btn");
@@ -522,8 +590,7 @@ async function executeCodeLogin(rawCodeInput, isAutoInvite = false) {
   try {
     const roomIdToUse = await resolveRoomIdForLogin();
     if (!roomIdToUse) {
-      errEl.textContent =
-        "Otwórz pełny link zaproszenia od Admina lub kliknij „Wpisz ręcznie hasło pokoju”.";
+      errEl.textContent = "Otwórz link zaproszenia od Admina lub kliknij „Wpisz ręcznie hasło pokoju”.";
       errEl.classList.remove("hidden");
       document.getElementById("room-field-wrap").classList.remove("hidden");
       return;
@@ -531,15 +598,13 @@ async function executeCodeLogin(rawCodeInput, isAutoInvite = false) {
 
     const data = await dbReadRoom(roomIdToUse);
     if (!data || !data.users || Object.keys(data.users).length === 0) {
-      errEl.textContent =
-        "Nie znaleziono pokoju ekipy w tej bazie danych. Sprawdź link zaproszenia lub adres Firebase.";
+      errEl.textContent = "Nie znaleziono pokoju ekipy w bazie danych.";
       errEl.classList.remove("hidden");
       return;
     }
 
     const inputCodeHash = await sha256Hex("PIN_" + cleanedCode);
 
-    // Dopasowanie zarówno po skrócie SHA-256, jak i po kodzie jawnym (odporne na polskie znaki i edycję w konsoli)
     const matchedUser = Object.values(data.users).find((u) => {
       if (u.codeHash && u.codeHash === inputCodeHash) return true;
       if (u.codePreview && cleanUserCode(u.codePreview) === cleanedCode) return true;
@@ -547,15 +612,13 @@ async function executeCodeLogin(rawCodeInput, isAutoInvite = false) {
     });
 
     if (!matchedUser) {
-      errEl.textContent = `Nie znaleziono użytkownika z kodem „${cleanedCode}”. Sprawdź literówki lub poproś Admina o nowy kod.`;
+      errEl.textContent = `Nieprawidłowy kod dostępu („${cleanedCode}”).`;
       errEl.classList.remove("hidden");
       return;
     }
 
     activeRoomId = roomIdToUse;
     pendingInviteCode = "";
-
-    // Wyczyść jednorazowy parametr ?code= z paska adresu, zostawiając ?room= dla łatwego odświeżania
     cleanUrlAfterInviteLogin(activeRoomId);
     finishLogin(matchedUser, data);
   } catch (err) {
@@ -574,22 +637,19 @@ function cleanUrlAfterInviteLogin(roomId) {
     const url = new URL(window.location.href);
     url.hash = "";
     url.searchParams.delete("code");
+    url.searchParams.delete("inv");
     if (roomId) url.searchParams.set("room", roomId);
     if (!CONFIG.FIREBASE_DB_URL && isCloudMode()) {
       url.searchParams.set("db", getEffectiveDbUrl());
     }
     window.history.replaceState(null, "", url.pathname + url.search);
-  } catch (_) {
-    // Ignoruj w starszych webview
-  }
+  } catch (_) {}
 }
 
 async function tryRestoreSession() {
   try {
     const saved = JSON.parse(safeStorageGet(STORAGE_KEYS.SESSION) || "null");
     if (!saved || !saved.roomId || !saved.userId) return;
-
-    // Jeśli kliknięto link do innego pokoju, nie nadpisuj go starą sesją
     if (activeRoomId && activeRoomId !== saved.roomId) return;
 
     const data = await dbReadRoom(saved.roomId);
@@ -600,14 +660,12 @@ async function tryRestoreSession() {
         finishLogin(user, data);
       }
     }
-  } catch (_) {
-    // Pozostań na ekranie logowania
-  }
+  } catch (_) {}
 }
 
 function finishLogin(user, initialRoomData) {
   currentUser = user;
-  crewShellRenderedForKey = ""; // Wymuś świeże zbudowanie panelu Ekipy dla zalogowanej roli
+  crewShellRenderedForKey = "";
   roomData = normalizeRoomPayload(initialRoomData) || {
     meta: {},
     users: { [user.id]: user },
@@ -623,9 +681,9 @@ function finishLogin(user, initialRoomData) {
     JSON.stringify({ roomId: activeRoomId, userId: user.id, codeHash: user.codeHash || "" })
   );
 
-  // Admin automatycznie rejestruje ten pokój jako domyślny w bazie, ułatwiając logowanie znajomym
   if (user.role === "admin") {
     registerDefaultHubRoom(activeRoomId);
+    sanitizeLegacyPlaintextCodesInDb();
   }
 
   document.getElementById("current-user-badge").textContent = `${user.avatar || "🍺"} ${user.name}`;
@@ -646,8 +704,21 @@ function finishLogin(user, initialRoomData) {
 function logoutUser(msg = "") {
   safeStorageRemove(STORAGE_KEYS.SESSION);
   currentUser = null;
+  selectedBarId = null;
+  pinPickMode = null;
   crewShellRenderedForKey = "";
+
   if (syncIntervalId) clearInterval(syncIntervalId);
+
+  // Pełny reset widoku karty szczegółów po wylogowaniu
+  const detailEl = document.getElementById("detail-view");
+  const listEl = document.getElementById("list-view");
+  const bannerEl = document.getElementById("pin-banner");
+  if (detailEl) detailEl.classList.add("hidden");
+  if (listEl) listEl.classList.remove("hidden");
+  if (bannerEl) bannerEl.classList.add("hidden");
+  switchSidebarTab("bars");
+
   document.getElementById("login-code-input").value = "";
   const errEl = document.getElementById("login-error");
   if (msg) {
@@ -660,7 +731,7 @@ function logoutUser(msg = "") {
 }
 
 // ============================================================================
-// IMPORT Z GOOGLE MAPS (CTRL+C -> CTRL+V / ZBIERACZ / KML)
+// IMPORT Z GOOGLE MAPS (POPRAWIONY FILTR BARÓW MLECZNYCH + POMOCNIK LINKÓW GOO.GL)
 // ============================================================================
 function injectTopbarGoogleButton() {
   const actions = document.querySelector(".topbar-actions");
@@ -849,6 +920,16 @@ function buildGoogleImportModal() {
         <input type="file" id="gmaps-file-input" accept=".kml,.json,.geojson" class="hidden" />
       </div>
 
+      <!-- Pomocnik dla skróconych linków z aplikacji mobilnej maps.app.goo.gl -->
+      <div id="gmaps-shortlink-helper" class="step-box hidden" style="border-color:var(--accent);">
+        <strong style="color:#fbbf24;">📱 Wykryto skrócony link z telefonu (goo.gl)</strong>
+        <p class="muted small-text">Wpisz nazwę tego lokalu w Tychach, aby automatycznie pobrać jego dokładną pinezkę:</p>
+        <div style="display:flex; gap:6px;">
+          <input type="text" id="gmaps-shortlink-name-input" placeholder="np. Pub pod Browarem" />
+          <button type="button" id="gmaps-shortlink-resolve-btn" class="btn-primary small">Znajdź</button>
+        </div>
+      </div>
+
       <div id="gmaps-preview-section" class="hidden" style="display:flex; flex-direction:column; gap:8px;">
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px;">
           <strong id="gmaps-preview-summary" style="color:var(--green); font-size:0.86rem;"></strong>
@@ -882,9 +963,22 @@ function buildGoogleImportModal() {
   document.getElementById("close-gmaps-modal-top").addEventListener("click", closeModal);
   document.getElementById("close-gmaps-modal-btn").addEventListener("click", closeModal);
 
+  document.getElementById("gmaps-shortlink-resolve-btn").addEventListener("click", async () => {
+    const q = document.getElementById("gmaps-shortlink-name-input").value.trim();
+    if (!q) return;
+    const found = await geocodeNameInTychy(q);
+    if (found) {
+      document.getElementById("gmaps-shortlink-helper").classList.add("hidden");
+      ingestGoogleCandidates([found]);
+    } else {
+      alert("Nie znaleziono lokalu o tej nazwie w Tychach.");
+    }
+  });
+
   window.addEventListener("paste", async (e) => {
     if (modal.classList.contains("hidden")) return;
-    if (document.activeElement && document.activeElement.id === "gmaps-preview-filter") return;
+    const activeId = document.activeElement ? document.activeElement.id : "";
+    if (activeId === "gmaps-preview-filter" || activeId === "gmaps-shortlink-name-input") return;
     e.preventDefault();
     const htmlData = e.clipboardData ? e.clipboardData.getData("text/html") : "";
     const textData = e.clipboardData ? e.clipboardData.getData("text/plain") : "";
@@ -990,6 +1084,7 @@ function buildGoogleImportModal() {
 
 function openGoogleImportModal() {
   googleImportCandidates = [];
+  document.getElementById("gmaps-shortlink-helper").classList.add("hidden");
   document.getElementById("gmaps-preview-section").classList.add("hidden");
   document.getElementById("save-gmaps-import-btn").classList.add("hidden");
   document.getElementById("gmaps-preview-filter").value = "";
@@ -998,6 +1093,7 @@ function openGoogleImportModal() {
 
 async function processPastedGoogleData(htmlText, plainText) {
   const rawItems = [];
+  let sawBareShortLink = false;
 
   if (plainText && plainText.trim().startsWith("{")) {
     try {
@@ -1005,9 +1101,7 @@ async function processPastedGoogleData(htmlText, plainText) {
       if (parsed && parsed.source === "gmaps_collector" && Array.isArray(parsed.items)) {
         rawItems.push(...parsed.items);
       }
-    } catch (_) {
-      // Nie JSON
-    }
+    } catch (_) {}
   }
 
   if (rawItems.length === 0 && htmlText && htmlText.includes("/maps/place/")) {
@@ -1064,9 +1158,18 @@ async function processPastedGoogleData(htmlText, plainText) {
         if (nonUrlLine) {
           const geocoded = await geocodeNameInTychy(nonUrlLine);
           if (geocoded) rawItems.push(geocoded);
+        } else {
+          sawBareShortLink = true;
         }
       }
     }
+  }
+
+  if (rawItems.length === 0 && sawBareShortLink) {
+    const helper = document.getElementById("gmaps-shortlink-helper");
+    helper.classList.remove("hidden");
+    document.getElementById("gmaps-shortlink-name-input").focus();
+    return;
   }
 
   if (rawItems.length === 0) {
@@ -1077,6 +1180,7 @@ async function processPastedGoogleData(htmlText, plainText) {
     return;
   }
 
+  document.getElementById("gmaps-shortlink-helper").classList.add("hidden");
   ingestGoogleCandidates(rawItems);
 }
 
@@ -1221,8 +1325,11 @@ function ingestGoogleCandidates(rawItems) {
 
     const catText = String(item.category || "").trim();
     const fullCheck = `${name} ${catText}`;
-    const isFastFoodOrCafe = DAYTIME_OR_FASTFOOD_RE.test(fullCheck) && !STRICT_BAR_CAT_RE.test(fullCheck);
-    const isStrictBar = STRICT_BAR_CAT_RE.test(fullCheck);
+
+    // Priorytet czarnej listy: "Bar Mleczny" lub "Kebab Bar" zostaje odznaczony mimo słowa "Bar"
+    const isFastFoodOrCafe =
+      DAYTIME_OR_FASTFOOD_RE.test(fullCheck) && !DEFINITE_PUB_OVERRIDE_RE.test(fullCheck);
+    const isStrictBar = !isFastFoodOrCafe && STRICT_BAR_CAT_RE.test(fullCheck);
 
     const cleanSlug = name.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 14);
     const id = `gm_${cleanSlug}_${Math.round(lat * 10000)}_${Math.round(lng * 10000)}`;
@@ -1286,7 +1393,7 @@ function renderGooglePreviewList() {
     const badges = [];
     if (c.category) badges.push(escapeHtml(c.category));
     if (!c.inTychy) badges.push("⚠️ Poza Tychami");
-    else if (c.isFastFoodOrCafe) badges.push("☕ Kawiarnia / Fast-food");
+    else if (c.isFastFoodOrCafe) badges.push("🚫 Bar mleczny / Fast-food / Kawiarnia");
 
     return `
       <label class="tag-check" style="justify-content:space-between;">
@@ -1397,7 +1504,7 @@ function injectSingleBarGooglePaste() {
 
     if (!coords) {
       msgEl.style.color = "#fbbf24";
-      msgEl.textContent = "Skopiuj pełny link z paska przeglądarki Google Maps lub wpisz nazwę niżej i kliknij 🔍 Szukaj.";
+      msgEl.textContent = "Wpisz nazwę lokalu w polu poniżej i kliknij 🔍 Szukaj (skrócony link z telefonu nie zawiera współrzędnych).";
       return;
     }
 
@@ -1508,7 +1615,7 @@ function pureJsSha256(ascii) {
 }
 
 // ============================================================================
-// MAPA I ZDARZENIA INTERFEJSU
+// MAPA I ZDARZENIA INTERFEJSU (PRZESUWANIE DOSTĘPNE DLA KAŻDEGO ZALOGOWANEGO!)
 // ============================================================================
 function initMap() {
   map = L.map("map").setView(CONFIG.TYCHY_CENTER, CONFIG.DEFAULT_ZOOM);
@@ -1523,12 +1630,18 @@ function initMap() {
   map.on("click", async (e) => {
     if (!pinPickMode || !currentUser) return;
 
-    if (pinPickMode === "move_bar" && movingBarId && currentUser.role === "admin") {
+    // Każdy zalogowany członek ekipy może przesunąć pinezkę lokalu
+    if (pinPickMode === "move_bar" && movingBarId) {
+      if (roomData.bars[movingBarId]) {
+        roomData.bars[movingBarId].lat = e.latlng.lat;
+        roomData.bars[movingBarId].lng = e.latlng.lng;
+      }
       await dbWritePath(activeRoomId, `bars/${movingBarId}`, "PATCH", {
         lat: e.latlng.lat,
         lng: e.latlng.lng
       });
       setPinPickMode(null);
+      renderEverything(false);
       await syncRoomFromCloud(false);
       return;
     }
@@ -1643,13 +1756,16 @@ function bindEvents() {
       }
 
       const adminId = "u_admin";
+      const adminHash = await sha256Hex("PIN_" + adminCode);
+
+      // Brak jawnego codePreview w bazie – kod Admina jest w 100% tajny
       const adminUser = {
         id: adminId,
         name: adminName,
         avatar: "👑",
         role: "admin",
-        codePreview: adminCode,
-        codeHash: await sha256Hex("PIN_" + adminCode)
+        codeHash: adminHash,
+        inviteToken: (await sha256Hex("INV_" + adminHash)).slice(0, 32)
       };
 
       const initialPayload = {
@@ -1658,7 +1774,7 @@ function bindEvents() {
           createdBy: adminName
         },
         users: { [adminId]: adminUser },
-        bars: STARTER_TYCHY_BARS,
+        bars: JSON.parse(JSON.stringify(STARTER_TYCHY_BARS)),
         ratings: {},
         wishlist: {}
       };
@@ -1669,7 +1785,7 @@ function bindEvents() {
       finishLogin(adminUser, initialPayload);
       openGoogleImportModal();
     } catch (err) {
-      errEl.textContent = err.message || "Nie udało się utworzyć bazy – sprawdź adres URL i Reguły Firebase.";
+      errEl.textContent = err.message || "Nie udało się utworzyć bazy – sprawdź Reguły Firebase.";
       errEl.classList.remove("hidden");
     }
   });
@@ -1849,11 +1965,12 @@ async function handleSaveBarForm(e) {
 }
 
 // ============================================================================
-// PRZELICZANIE DANYCH I RENDEROWANIE WIDOKÓW (BEZ RESETOWANIA FORMULARZY!)
+// PRZELICZANIE DANYCH I RENDEROWANIE WIDOKÓW
 // ============================================================================
 function getEnrichedBars() {
   return Object.values(roomData.bars || {}).map((bar) => {
     const revMap = roomData.ratings[bar.id] || {};
+    // Oceny (nawet po usunięciu członka z ekipy) zostają zachowane w średniej lokalu
     const reviews = Object.entries(revMap).map(([uid, r]) => ({
       ...r,
       userId: uid,
@@ -1875,6 +1992,7 @@ function getEnrichedBars() {
       ? Math.max(...validUserAvgs) - Math.min(...validUserAvgs)
       : 0;
 
+    // Lista "Chcę tu iść" uwzględnia wyłącznie aktywnych członków ekipy
     const wishMap = roomData.wishlist[bar.id] || {};
     const wishUserIds = Object.keys(wishMap).filter((uid) => wishMap[uid] && roomData.users[uid]);
     const wishNames = wishUserIds.map((uid) => roomData.users[uid].name);
@@ -1924,12 +2042,11 @@ function renderEverything(isSilentSync = false) {
   renderBarsTab();
   renderMeetupTab();
   renderStatsTab();
-  renderCrewTab(); // Bezpieczne: aktualizuje wyłącznie listę osób, nie rusza formularza dodawania!
+  renderCrewTab();
 
   const hasActiveMeetup = Boolean(roomData.meetup && roomData.meetup.active);
   document.getElementById("meetup-badge").classList.toggle("hidden", !hasActiveMeetup);
 
-  // Nie nadpisuj widoku szczegółów baru podczas cichej synchronizacji w tle, aby nie skasować wpisywanego komentarza
   if (selectedBarId && !isSilentSync) {
     openBarDetail(selectedBarId, false);
   }
@@ -2044,7 +2161,7 @@ function renderBarsTab() {
       badgeText = `📌 ${bar.wishCount}`;
     }
 
-    const pricePart = bar.numericPrice ? ` • 🍺 ${bar.numericPrice.toFixed(2).replace(".00", "")} zł` : "";
+    const pricePart = bar.numericPrice ? ` • 🍺 ${formatZl(bar.numericPrice)}` : "";
     const countPart = bar.stats.count ? ` • ${bar.stats.count} ocen` : "";
     const wishPart = bar.wishCount ? ` • 📌 ${bar.wishCount} chętnych` : "";
 
@@ -2074,11 +2191,11 @@ function renderBarsTab() {
 }
 
 // ============================================================================
-// SZCZEGÓŁY BARU, OCENIANIE I TAGI
+// SZCZEGÓŁY BARU, UPRAWNIENIA DLA KAŻDEGO, ZABEZPIECZONA CENA I USUWANIE OCENY
 // ============================================================================
 function openBarDetail(barId, flyTo = false) {
   const bar = getEnrichedBars().find((b) => b.id === barId);
-  if (!bar) {
+  if (!bar || !currentUser) {
     selectedBarId = null;
     document.getElementById("detail-view").classList.add("hidden");
     document.getElementById("list-view").classList.remove("hidden");
@@ -2092,8 +2209,8 @@ function openBarDetail(barId, flyTo = false) {
   const detailEl = document.getElementById("detail-view");
   detailEl.classList.remove("hidden");
 
-  const isAdmin = currentUser && currentUser.role === "admin";
-  const myExisting = (currentUser && roomData.ratings[bar.id] && roomData.ratings[bar.id][currentUser.id]) || {
+  const hasMyRating = Boolean(roomData.ratings[bar.id] && roomData.ratings[bar.id][currentUser.id]);
+  const myExisting = (hasMyRating && roomData.ratings[bar.id][currentUser.id]) || {
     cena: 4,
     piwo: 4,
     drinki: 0,
@@ -2112,11 +2229,9 @@ function openBarDetail(barId, flyTo = false) {
         <button id="wish-btn" class="btn-secondary ${bar.iWantToGo ? "active-wish" : ""}">
           📌 ${bar.iWantToGo ? "Chcę iść ✓" : "Chcę tu iść"} (${bar.wishCount})
         </button>
-        ${isAdmin ? `
-          <button id="edit-bar-btn" class="btn-secondary" title="Edytuj nazwę, adres i tagi">✏️</button>
-          <button id="move-bar-btn" class="btn-secondary" title="Przesuń pinezkę na mapie">📍</button>
-          <button id="delete-bar-btn" class="btn-danger" title="Usuń lokal">🗑️</button>
-        ` : ""}
+        <button id="edit-bar-btn" class="btn-secondary" title="Edytuj nazwę, adres i tagi">✏️</button>
+        <button id="move-bar-btn" class="btn-secondary" title="Przesuń pinezkę na mapie">📍</button>
+        <button id="delete-bar-btn" class="btn-danger" title="Usuń lokal">🗑️</button>
       </div>
     </div>
 
@@ -2141,12 +2256,15 @@ function openBarDetail(barId, flyTo = false) {
     </div>
 
     <div class="price-banner">
-      <span>🍺 Cena 0,5 l lanego piwa:</span>
-      <strong>
-        ${bar.numericPrice
-          ? `${bar.numericPrice.toFixed(2).replace(".00", "")} zł <span class="muted small-text">(${escapeHtml(bar.beerPriceBy || "ekipa")}, ${escapeHtml(bar.beerPriceDate || "")})</span>`
-          : " Jeszcze nie wpisano"}
-      </strong>
+      <div>
+        <span>🍺 Cena 0,5 l lanego piwa: </span>
+        <strong>
+          ${bar.numericPrice
+            ? `${formatZl(bar.numericPrice)} <span class="muted small-text">(${escapeHtml(bar.beerPriceBy || "ekipa")}, ${escapeHtml(bar.beerPriceDate || "")})</span>`
+            : "Jeszcze nie wpisano"}
+        </strong>
+      </div>
+      ${bar.numericPrice ? `<button type="button" id="clear-beer-price-btn" class="btn-danger small" title="Usuń błędną cenę piwa">✕ Wyczyść</button>` : ""}
     </div>
 
     <div class="card-box">
@@ -2174,12 +2292,20 @@ function openBarDetail(barId, flyTo = false) {
     </div>
 
     <form id="rate-form" class="card-box">
-      <strong>Twoja ocena (${escapeHtml(currentUser.name)})</strong>
+      <strong>${hasMyRating ? "Edytuj swoją ocenę" : "Twoja ocena"} (${escapeHtml(currentUser.name)})</strong>
       ${CATEGORIES.map((c) => renderStarButtons(c, myExisting[c.key])).join("")}
 
       <div class="rate-field">
-        <span>🍺 Zaktualizuj cenę 0,5 l lanego piwa w zł (opcjonalnie)</span>
-        <input type="number" step="0.5" min="0" id="rate-beer-price" placeholder="${bar.numericPrice ? "Obecnie: " + bar.numericPrice + " zł" : "np. 14"}" />
+        <span>🍺 Zaktualizuj cenę 0,5 l lanego piwa (${CONFIG.MIN_BEER_PRICE}–${CONFIG.MAX_BEER_PRICE} zł, opcjonalnie)</span>
+        <input
+          type="number"
+          step="0.5"
+          min="${CONFIG.MIN_BEER_PRICE}"
+          max="${CONFIG.MAX_BEER_PRICE}"
+          id="rate-beer-price"
+          placeholder="${bar.numericPrice ? "Obecnie: " + formatZl(bar.numericPrice) : "np. 14"}"
+        />
+        <div id="rate-price-error" class="error-msg hidden"></div>
       </div>
 
       <div class="rate-field">
@@ -2188,6 +2314,7 @@ function openBarDetail(barId, flyTo = false) {
       </div>
 
       <button type="submit" class="btn-primary full-width">Zapisz moją ocenę</button>
+      ${hasMyRating ? `<button type="button" id="clear-rating-btn" class="btn-danger full-width">🗑️ Usuń moją ocenę lokalu</button>` : ""}
     </form>
 
     <div>
@@ -2244,21 +2371,52 @@ function openBarDetail(barId, flyTo = false) {
     });
   });
 
-  if (isAdmin) {
-    document.getElementById("edit-bar-btn").addEventListener("click", () => openBarModal(bar));
-    document.getElementById("move-bar-btn").addEventListener("click", () => {
-      movingBarId = bar.id;
-      setPinPickMode("move_bar", `📍 Kliknij nowe miejsce na mapie dla lokalu „${bar.name}”.`);
+  // Edycja, przesuwanie i usuwanie baru aktywne dla każdego zalogowanego członka ekipy
+  document.getElementById("edit-bar-btn").addEventListener("click", () => openBarModal(bar));
+
+  document.getElementById("move-bar-btn").addEventListener("click", () => {
+    movingBarId = bar.id;
+    setPinPickMode("move_bar", `📍 Kliknij nowe miejsce na mapie dla lokalu „${bar.name}”.`);
+  });
+
+  document.getElementById("delete-bar-btn").addEventListener("click", async () => {
+    if (!confirm(`Usunąć lokal „${bar.name}” wraz z jego ocenami?`)) return;
+    delete roomData.bars[bar.id];
+    delete roomData.ratings[bar.id];
+    delete roomData.wishlist[bar.id];
+    selectedBarId = null;
+    await dbWritePath(activeRoomId, `bars/${bar.id}`, "DELETE");
+    await dbWritePath(activeRoomId, `ratings/${bar.id}`, "DELETE");
+    await dbWritePath(activeRoomId, `wishlist/${bar.id}`, "DELETE");
+    renderEverything(false);
+    await syncRoomFromCloud(false);
+  });
+
+  // Czyszczenie błędnie wpisanej ceny piwa
+  const clearPriceBtn = document.getElementById("clear-beer-price-btn");
+  if (clearPriceBtn) {
+    clearPriceBtn.addEventListener("click", async () => {
+      if (!confirm("Wyczyścić wpisaną cenę piwa w tym lokalu?")) return;
+      if (roomData.bars[bar.id]) {
+        delete roomData.bars[bar.id].beerPrice;
+        delete roomData.bars[bar.id].beerPriceBy;
+        delete roomData.bars[bar.id].beerPriceDate;
+        await dbWritePath(activeRoomId, `bars/${bar.id}`, "PUT", roomData.bars[bar.id]);
+      }
+      renderEverything(false);
+      await syncRoomFromCloud(false);
     });
-    document.getElementById("delete-bar-btn").addEventListener("click", async () => {
-      if (!confirm(`Usunąć lokal „${bar.name}” wraz z jego ocenami?`)) return;
-      delete roomData.bars[bar.id];
-      delete roomData.ratings[bar.id];
-      delete roomData.wishlist[bar.id];
-      selectedBarId = null;
-      await dbWritePath(activeRoomId, `bars/${bar.id}`, "DELETE");
-      await dbWritePath(activeRoomId, `ratings/${bar.id}`, "DELETE");
-      await dbWritePath(activeRoomId, `wishlist/${bar.id}`, "DELETE");
+  }
+
+  // Usuwanie własnej oceny lokalu
+  const clearRatingBtn = document.getElementById("clear-rating-btn");
+  if (clearRatingBtn) {
+    clearRatingBtn.addEventListener("click", async () => {
+      if (!confirm("Usunąć Twoją ocenę tego lokalu?")) return;
+      if (roomData.ratings[bar.id]) {
+        delete roomData.ratings[bar.id][currentUser.id];
+      }
+      await dbWritePath(activeRoomId, `ratings/${bar.id}/${currentUser.id}`, "DELETE");
       renderEverything(false);
       await syncRoomFromCloud(false);
     });
@@ -2276,6 +2434,22 @@ function openBarDetail(barId, flyTo = false) {
 
   document.getElementById("rate-form").addEventListener("submit", async (e) => {
     e.preventDefault();
+    const priceErrEl = document.getElementById("rate-price-error");
+    priceErrEl.classList.add("hidden");
+
+    const newPriceRaw = document.getElementById("rate-beer-price").value.trim();
+    let validatedPrice = null;
+
+    if (newPriceRaw !== "") {
+      const numVal = Number(newPriceRaw);
+      if (!Number.isFinite(numVal) || numVal < CONFIG.MIN_BEER_PRICE || numVal > CONFIG.MAX_BEER_PRICE) {
+        priceErrEl.textContent = `Cena piwa musi mieścić się w przedziale od ${CONFIG.MIN_BEER_PRICE} do ${CONFIG.MAX_BEER_PRICE} zł.`;
+        priceErrEl.classList.remove("hidden");
+        return;
+      }
+      validatedPrice = Number(numVal.toFixed(2));
+    }
+
     const today = new Date().toLocaleDateString("pl-PL");
 
     const ratingPayload = {
@@ -2294,10 +2468,9 @@ function openBarDetail(barId, flyTo = false) {
     roomData.ratings[bar.id][currentUser.id] = ratingPayload;
     await dbWritePath(activeRoomId, `ratings/${bar.id}/${currentUser.id}`, "PUT", ratingPayload);
 
-    const newPriceRaw = document.getElementById("rate-beer-price").value.trim();
-    if (newPriceRaw && Number(newPriceRaw) > 0) {
+    if (validatedPrice !== null) {
       const pricePatch = {
-        beerPrice: Number(newPriceRaw),
+        beerPrice: validatedPrice,
         beerPriceBy: currentUser.name,
         beerPriceDate: today
       };
@@ -2334,7 +2507,7 @@ function renderStarButtons(cat, currentVal) {
 }
 
 // ============================================================================
-// ZAKŁADKA 2: USTAWKA
+// ZAKŁADKA 2: USTAWKA (ODPORNA NA USUNIĘTYCH UŻYTKOWNIKÓW)
 // ============================================================================
 function renderMeetupTab() {
   const wrap = document.getElementById("meetup-content");
@@ -2363,14 +2536,17 @@ function renderMeetupTab() {
   const outNames = [];
 
   Object.entries(rsvp).forEach(([uid, status]) => {
-    const uName = roomData.users[uid] ? `${roomData.users[uid].avatar || "🍺"} ${roomData.users[uid].name}` : null;
-    if (!uName) return;
+    const u = roomData.users[uid];
+    if (!u) return;
+    const uName = `${u.avatar || "🍺"} ${u.name}`;
     if (status === "in") goingNames.push(uName);
     else if (status === "maybe") maybeNames.push(uName);
     else if (status === "out") outNames.push(uName);
   });
 
-  const totalVotes = Object.keys(votes).length || 1;
+  // Licz tylko głosy aktywnych członków ekipy
+  const activeVoteEntries = Object.entries(votes).filter(([uid]) => Boolean(roomData.users[uid]));
+  const totalVotes = activeVoteEntries.length || 1;
   const canClose = currentUser && (currentUser.role === "admin" || currentUser.name === m.createdBy);
 
   wrap.innerHTML = `
@@ -2403,9 +2579,9 @@ function renderMeetupTab() {
       ${(m.barIds || []).map((bid) => {
         const bar = roomData.bars[bid];
         if (!bar) return "";
-        const voters = Object.entries(votes)
+        const voters = activeVoteEntries
           .filter(([, vBarId]) => vBarId === bid)
-          .map(([uid]) => (roomData.users[uid] ? roomData.users[uid].name : ""));
+          .map(([uid]) => roomData.users[uid].name);
         const pct = Math.round((voters.length / totalVotes) * 100);
 
         return `
@@ -2579,7 +2755,7 @@ function renderStatsTab() {
         : cheapest3.map((b) => `
             <div class="member-row">
               <span>${escapeHtml(b.name)}</span>
-              <strong style="color:var(--green);">${b.numericPrice.toFixed(2).replace(".00", "")} zł</strong>
+              <strong style="color:var(--green);">${formatZl(b.numericPrice)}</strong>
             </div>
           `).join("")
       }
@@ -2611,9 +2787,9 @@ function renderStatsTab() {
 }
 
 // ============================================================================
-// ZAKŁADKA 4: EKIPA I PANEL ADMINA (STABILNY FORMULARZ BEZ CZYSZCZENIA PÓL!)
+// ZAKŁADKA 4: EKIPA I PANEL ADMINA (OCENY ZOSTAJĄ, CHCĘ TU IŚĆ ZNIKA PRZY USUNIĘCIU)
 // ============================================================================
-function buildInviteUrl(userCode = "") {
+function buildInviteUrl(userCode = "", inviteToken = "") {
   const url = new URL(window.location.href);
   url.hash = "";
   url.search = "";
@@ -2622,6 +2798,8 @@ function buildInviteUrl(userCode = "") {
   }
   if (userCode) {
     url.searchParams.set("code", cleanUserCode(userCode));
+  } else if (inviteToken) {
+    url.searchParams.set("inv", inviteToken);
   }
   if (!CONFIG.FIREBASE_DB_URL && isCloudMode()) {
     url.searchParams.set("db", getEffectiveDbUrl());
@@ -2629,32 +2807,43 @@ function buildInviteUrl(userCode = "") {
   return url.toString();
 }
 
+// Usuwa członka ekipy + wszystkie jego "Chcę tu iść" + głosy w Ustawce, ZACHOWUJĄC jego oceny barów!
+async function removeMemberFromCrew(uid) {
+  delete roomData.users[uid];
+  await dbWritePath(activeRoomId, `users/${uid}`, "DELETE");
+
+  // Wyczyść wszystkie "Chcę tu iść" (wishlist) tej osoby we wszystkich lokalach
+  for (const barId of Object.keys(roomData.wishlist || {})) {
+    if (roomData.wishlist[barId] && roomData.wishlist[barId][uid]) {
+      delete roomData.wishlist[barId][uid];
+      await dbWritePath(activeRoomId, `wishlist/${barId}/${uid}`, "DELETE");
+    }
+  }
+
+  // Wyczyść głosy i deklaracje w aktywnej Ustawce
+  if (roomData.meetup) {
+    if (roomData.meetup.votes && roomData.meetup.votes[uid]) {
+      delete roomData.meetup.votes[uid];
+      await dbWritePath(activeRoomId, `meetup/votes/${uid}`, "DELETE");
+    }
+    if (roomData.meetup.rsvp && roomData.meetup.rsvp[uid]) {
+      delete roomData.meetup.rsvp[uid];
+      await dbWritePath(activeRoomId, `meetup/rsvp/${uid}`, "DELETE");
+    }
+  }
+}
+
 function renderCrewTab() {
   if (!currentUser) return;
 
   const wrap = document.getElementById("crew-content");
   const isAdmin = currentUser.role === "admin";
-  const shellKey = `${activeRoomId}_${currentUser.id}_${currentUser.role}_${Boolean(CONFIG.FIREBASE_DB_URL)}`;
+  const shellKey = `${activeRoomId}_${currentUser.id}_${currentUser.role}`;
 
-  // Szkielet z formularzem dodawania znajomego budujemy TYLKO RAZ, dzięki czemu synchronizacja w tle nigdy nie czyści wpisywanego tekstu!
   if (crewShellRenderedForKey !== shellKey || !document.getElementById("crew-members-list")) {
     crewShellRenderedForKey = shellKey;
 
-    const missingHardcodedDbWarning = isAdmin && !CONFIG.FIREBASE_DB_URL && isCloudMode()
-      ? `
-        <div class="card-box" style="border-color:#fbbf24; background:rgba(245,158,11,0.08);">
-          <strong>💡 Wskazówka dla GitHuba</strong>
-          <p class="muted small-text">
-            Twój adres Firebase jest teraz zapisany lokalnie w przeglądarce (dołączamy go automatycznie do linków zaproszeń). Aby każde urządzenie łączyło się z bazą także z czystego adresu strony, wklej tę linijkę na górze <code>app.js</code> na GitHubie:
-          </p>
-          <button type="button" id="copy-db-config-line-btn" class="btn-secondary small full-width">📋 Skopiuj linijkę FIREBASE_DB_URL</button>
-        </div>
-      `
-      : "";
-
     wrap.innerHTML = `
-      ${missingHardcodedDbWarning}
-
       <div class="card-box" style="border-color:var(--accent);">
         <h3>📍 Hurtowy import z Google Maps</h3>
         <p class="muted small-text">
@@ -2686,7 +2875,7 @@ function renderCrewTab() {
         <h3 id="crew-members-heading">👥 Członkowie ekipy</h3>
         <p class="muted small-text">
           ${isAdmin
-            ? "Kliknij „📋 Zaproszenie” (pełna wiadomość) lub „🔗 Link” (sam link logujący 1 kliknięciem) i wyślij znajomemu."
+            ? "Kody są szyfrowane w chmurze. Wyślij znajomemu zaproszenie lub zmień jego kod przyciskiem 🔑."
             : "Lista osób mających dostęp do Waszej wspólnej mapy Tychów."}
         </p>
         <div id="crew-members-list" style="display:flex; flex-direction:column; gap:7px;"></div>
@@ -2704,22 +2893,13 @@ function renderCrewTab() {
       ` : `
         <div class="card-box">
           <h3>🔗 Link do naszej mapy</h3>
-          <p class="muted small-text">Możesz dodać tę stronę do ekranu głównego telefonu w menu przeglądarki.</p>
+          <p class="muted small-text">Możesz dodać tę stronę do ekranu głównego telefonu jak zwykłą aplikację.</p>
           <button type="button" id="copy-raw-link-btn" class="btn-secondary full-width">📋 Kopiuj adres pokoju</button>
         </div>
       `}
     `;
 
     document.getElementById("crew-gmaps-import-btn").addEventListener("click", openGoogleImportModal);
-
-    const copyConfigBtn = document.getElementById("copy-db-config-line-btn");
-    if (copyConfigBtn) {
-      copyConfigBtn.addEventListener("click", async () => {
-        await copyTextSafe(`FIREBASE_DB_URL: "${getEffectiveDbUrl()}",`);
-        copyConfigBtn.textContent = "✅ Skopiowano linijkę do wklejenia w app.js!";
-        setTimeout(() => (copyConfigBtn.textContent = "📋 Skopiuj linijkę FIREBASE_DB_URL"), 2800);
-      });
-    }
 
     if (!isAdmin) {
       const copyBtn = document.getElementById("copy-raw-link-btn");
@@ -2730,7 +2910,6 @@ function renderCrewTab() {
         });
       }
     } else {
-      // Obsługa formularza dodawania znajomego (z blokadą przycisku i natychmiastowym dopisaniem do listy)
       document.getElementById("add-friend-form").addEventListener("submit", async (e) => {
         e.preventDefault();
         const nameEl = document.getElementById("friend-name-input");
@@ -2742,7 +2921,6 @@ function renderCrewTab() {
         const name = nameEl.value.trim();
         const rawCode = cleanUserCode(codeEl.value);
         const avatar = avatarEl.value;
-
         if (!name || !rawCode) return;
 
         submitBtn.disabled = true;
@@ -2751,39 +2929,38 @@ function renderCrewTab() {
 
         try {
           const codeHash = await sha256Hex("PIN_" + rawCode);
-
-          const duplicate = Object.values(roomData.users || {}).find(
-            (u) => u.codeHash === codeHash || cleanUserCode(u.codePreview) === rawCode
-          );
+          const duplicate = Object.values(roomData.users || {}).find((u) => u.codeHash === codeHash);
           if (duplicate) {
             feedbackEl.className = "error-msg";
-            feedbackEl.textContent = `Kod „${rawCode}” ma już użytkownik ${duplicate.name}. Wymyśl inny kod.`;
+            feedbackEl.textContent = `Ten kod ma już użytkownik ${duplicate.name}. Wymyśl inny kod.`;
             feedbackEl.classList.remove("hidden");
             return;
           }
 
           const uid = "u_" + Date.now();
+          const inviteToken = (await sha256Hex("INV_" + codeHash)).slice(0, 32);
+
+          // W Firebase zapisujemy wyłącznie skrót SHA-256 i token zaproszenia (bez jawnego codePreview!)
           const newMember = {
             id: uid,
             name,
             avatar,
             role: "member",
-            codePreview: rawCode,
-            codeHash
+            codeHash,
+            inviteToken
           };
 
-          // Natychmiast dodaj w pamięci i zapisz w Firebase
+          saveCodeInAdminVault(activeRoomId, uid, rawCode);
           roomData.users[uid] = newMember;
           renderCrewMembersListOnly();
 
           await dbWritePath(activeRoomId, `users/${uid}`, "PUT", newMember);
           await registerDefaultHubRoom(activeRoomId);
 
-          // Wyczyść formularz dopiero PO udanym zapisie w bazie
           nameEl.value = "";
           codeEl.value = "";
           feedbackEl.className = "success-toast";
-          feedbackEl.textContent = `✅ Dodano użytkownika ${name} (kod: ${rawCode})! Kliknij niżej „📋 Zaproszenie”.`;
+          feedbackEl.textContent = `✅ Dodano użytkownika ${name}! Kliknij przy nim „📋 Zaproszenie”.`;
           feedbackEl.classList.remove("hidden");
 
           await syncRoomFromCloud(false);
@@ -2831,34 +3008,42 @@ function renderCrewMembersListOnly() {
     headingEl.textContent = `👥 Członkowie ekipy (${members.length})`;
   }
 
-  listEl.innerHTML = members.map((m) => `
-    <div class="member-row" style="flex-wrap:wrap;">
-      <div>
-        <strong>${escapeHtml(m.avatar || "🍺")} ${escapeHtml(m.name)}</strong>
-        ${m.role === "admin" ? `<span class="mini-tag">Admin</span>` : ""}
-        ${isAdmin && m.codePreview ? `<div class="muted small-text">Kod: <code>${escapeHtml(m.codePreview)}</code></div>` : ""}
-      </div>
-      ${isAdmin ? `
-        <div style="display:flex; gap:5px; flex-wrap:wrap;">
-          ${m.codePreview ? `
-            <button type="button" class="btn-secondary small copy-invite-btn" data-name="${escapeHtml(m.name)}" data-code="${escapeHtml(m.codePreview)}">📋 Zaproszenie</button>
-            <button type="button" class="btn-secondary small copy-direct-link-btn" data-code="${escapeHtml(m.codePreview)}" title="Kopiuj sam link automatycznego logowania">🔗 Link</button>
-          ` : ""}
-          ${m.id !== currentUser.id ? `<button type="button" class="btn-danger small remove-member-btn" data-uid="${escapeHtml(m.id)}">Usuń</button>` : ""}
+  listEl.innerHTML = members.map((m) => {
+    const vaultCode = isAdmin && m.role !== "admin" ? getCodeFromAdminVault(activeRoomId, m.id) : "";
+
+    return `
+      <div class="member-row" style="flex-wrap:wrap;">
+        <div>
+          <strong>${escapeHtml(m.avatar || "🍺")} ${escapeHtml(m.name)}</strong>
+          ${m.role === "admin" ? `<span class="mini-tag">Admin</span>` : ""}
+          ${vaultCode ? `<div class="muted small-text">Kod: <code>${escapeHtml(vaultCode)}</code></div>` : ""}
         </div>
-      ` : ""}
-    </div>
-  `).join("");
+        ${isAdmin && m.id !== currentUser.id ? `
+          <div style="display:flex; gap:5px; flex-wrap:wrap;">
+            <button type="button" class="btn-secondary small copy-invite-btn" data-uid="${escapeHtml(m.id)}" data-name="${escapeHtml(m.name)}">📋 Zaproszenie</button>
+            <button type="button" class="btn-secondary small copy-direct-link-btn" data-uid="${escapeHtml(m.id)}" title="Kopiuj sam link logujący 1 kliknięciem">🔗 Link</button>
+            <button type="button" class="btn-secondary small reset-code-btn" data-uid="${escapeHtml(m.id)}" title="Ustaw nowy kod logowania">🔑</button>
+            <button type="button" class="btn-danger small remove-member-btn" data-uid="${escapeHtml(m.id)}">Usuń</button>
+          </div>
+        ` : ""}
+      </div>
+    `;
+  }).join("");
 
   if (!isAdmin) return;
 
   listEl.querySelectorAll(".copy-invite-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      const personalUrl = buildInviteUrl(btn.dataset.code);
+      const m = roomData.users[btn.dataset.uid];
+      if (!m) return;
+      const vaultCode = getCodeFromAdminVault(activeRoomId, m.id);
+      const personalUrl = vaultCode
+        ? buildInviteUrl(vaultCode, "")
+        : buildInviteUrl("", m.inviteToken || "");
+      const codeLine = vaultCode ? `\nTwój kod zapasowy: ${vaultCode}` : "";
       const msg =
-        `Hej ${btn.dataset.name}! Wbijaj na naszą mapę Tyskich Barów 🍻\n` +
-        `Kliknij swój link (zaloguje Cię automatycznie):\n${personalUrl}\n` +
-        `Twój kod zapasowy: ${btn.dataset.code}`;
+        `Hej ${m.name}! Wbijaj na naszą mapę Tyskich Barów 🍻\n` +
+        `Kliknij swój link (zaloguje Cię automatycznie):\n${personalUrl}${codeLine}`;
       await copyTextSafe(msg);
       btn.textContent = "✅ Skopiowano!";
       setTimeout(() => (btn.textContent = "📋 Zaproszenie"), 2200);
@@ -2867,10 +3052,37 @@ function renderCrewMembersListOnly() {
 
   listEl.querySelectorAll(".copy-direct-link-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      const personalUrl = buildInviteUrl(btn.dataset.code);
+      const m = roomData.users[btn.dataset.uid];
+      if (!m) return;
+      const vaultCode = getCodeFromAdminVault(activeRoomId, m.id);
+      const personalUrl = vaultCode
+        ? buildInviteUrl(vaultCode, "")
+        : buildInviteUrl("", m.inviteToken || "");
       await copyTextSafe(personalUrl);
       btn.textContent = "✅ Link!";
       setTimeout(() => (btn.textContent = "🔗 Link"), 2200);
+    });
+  });
+
+  listEl.querySelectorAll(".reset-code-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const m = roomData.users[btn.dataset.uid];
+      if (!m) return;
+      const newRaw = prompt(`Wpisz nowy kod logowania dla użytkownika „${m.name}”:`);
+      if (!newRaw) return;
+      const cleaned = cleanUserCode(newRaw);
+      if (!cleaned) return;
+
+      const newHash = await sha256Hex("PIN_" + cleaned);
+      const newToken = (await sha256Hex("INV_" + newHash)).slice(0, 32);
+      saveCodeInAdminVault(activeRoomId, m.id, cleaned);
+      m.codeHash = newHash;
+      m.inviteToken = newToken;
+      await dbWritePath(activeRoomId, `users/${m.id}`, "PATCH", {
+        codeHash: newHash,
+        inviteToken: newToken
+      });
+      renderCrewMembersListOnly();
     });
   });
 
@@ -2878,10 +3090,9 @@ function renderCrewMembersListOnly() {
     btn.addEventListener("click", async () => {
       const uid = btn.dataset.uid;
       const target = roomData.users[uid];
-      if (!target || !confirm(`Odebrać dostęp użytkownikowi „${target.name}”?`)) return;
-      delete roomData.users[uid];
-      renderCrewMembersListOnly();
-      await dbWritePath(activeRoomId, `users/${uid}`, "DELETE");
+      if (!target || !confirm(`Odebrać dostęp użytkownikowi „${target.name}”? (Jego oceny barów zostaną zachowane, a „Chcę tu iść” usunięte).`)) return;
+      await removeMemberFromCrew(uid);
+      renderEverything(false);
       await syncRoomFromCloud(false);
     });
   });
