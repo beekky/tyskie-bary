@@ -4,7 +4,7 @@
 const CONFIG = {
   // Wklej adres URL bazy Firebase Realtime Database (plan Spark – 0 zł, bez karty),
   // np. "https://tyskie-bary-default-rtdb.europe-west1.firebasedatabase.app"
-  FIREBASE_DB_URL: "",
+  FIREBASE_DB_URL: "https://tyskie-bary-default-rtdb.europe-west1.firebasedatabase.app",
 
   TYCHY_CENTER: [50.1235, 18.9885],
   DEFAULT_ZOOM: 13
