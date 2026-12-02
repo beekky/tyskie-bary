@@ -5,7 +5,7 @@ const CONFIG = {
   // Opcja 1 (szybki start): Wpisz swój kod wprost.
   // Opcja 2 (publiczny GitHub): Wygeneruj skrót przyciskiem 🔑 w aplikacji,
   // wklej go do ACCESS_CODE_SHA256, a ACCESS_CODE ustaw na "".
-  ACCESS_CODE: "TYCHY1",
+  ACCESS_CODE: "PIWO",
   ACCESS_CODE_SHA256: "",
 
   // Środek mapy – Tychy
