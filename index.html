@@ -3,65 +3,121 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Moje Tyskie Bary – Prywatna Mapa</title>
+  <title>Tyskie Bary – Mapa Ekipy</title>
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="style.css?v=5" />
 </head>
 <body>
-  <!-- Ekran blokady prywatnym kodem -->
-  <div id="login-modal" class="modal-backdrop">
-    <div class="modal-card">
-      <div class="logo-big">🍺</div>
-      <h1>Moje Tyskie Bary</h1>
-      <p class="muted">Prywatna mapa i dziennik ocen lokali w Tychach.</p>
+  <!-- Ekran logowania i tworzenia nowej mapy ekipy -->
+  <div id="auth-modal" class="modal-backdrop">
+    <div class="modal-card auth-card">
+      <div class="logo-big">🍻</div>
+      <h1>Tyskie Bary</h1>
+      <p class="muted">Wspólna mapa pubów, ocen i ustawek w Tychach.</p>
+
+      <!-- Konfiguracja adresu bazy (widoczna tylko jeśli nie wpisano URL w app.js) -->
+      <div id="db-setup-box" class="setup-alert hidden">
+        <strong>⚙️ Podłącz darmową bazę Firebase</strong>
+        <p class="muted small-text">
+          Wklej adres <code>https://...firebasedatabase.app</code> (lub wpisz go na stałe w pliku <code>app.js</code>).
+        </p>
+        <input type="url" id="db-url-input" placeholder="https://twoja-baza.europe-west1.firebasedatabase.app" />
+        <div class="setup-actions">
+          <button type="button" id="save-db-url-btn" class="btn-primary small">Zapisz adres bazy</button>
+          <button type="button" id="use-local-demo-btn" class="btn-secondary small">Tryb testowy offline</button>
+        </div>
+      </div>
+
+      <!-- Przełącznik: Logowanie / Nowa ekipa -->
+      <div class="auth-tabs">
+        <button type="button" id="switch-login-btn" class="auth-tab active">🔑 Wejdź z kodem</button>
+        <button type="button" id="switch-create-btn" class="auth-tab">🚀 Załóż nową ekipę</button>
+      </div>
+
+      <!-- Formularz logowania -->
       <form id="login-form">
-        <input
-          type="password"
-          id="pin-input"
-          placeholder="Wpisz swój kod dostępu"
-          autocomplete="current-password"
-          required
-        />
-        <div id="login-error" class="error-msg hidden">Nieprawidłowy kod dostępu.</div>
-        <button type="submit" class="btn-primary full-width">Odblokuj mapę</button>
+        <div id="room-field-wrap">
+          <label>Hasło wspólne ekipy</label>
+          <input type="text" id="login-room-input" placeholder="np. TYCHY2026" autocomplete="off" />
+        </div>
+        <div id="invite-room-info" class="invite-pill hidden">
+          <span>✅ Pokój ekipy wczytany z linku zaproszenia</span>
+          <button type="button" id="change-room-btn" class="btn-link">Zmień</button>
+        </div>
+
+        <label>Twój indywidualny kod dostępu</label>
+        <input type="password" id="login-code-input" placeholder="np. MAREK77" autocomplete="off" required />
+
+        <div id="login-error" class="error-msg hidden"></div>
+        <button type="submit" class="btn-primary full-width">Wejdź do mapy</button>
+      </form>
+
+      <!-- Formularz pierwszego utworzenia pokoju przez Admina -->
+      <form id="create-room-form" class="hidden">
+        <label>Wymyśl wspólne hasło pokoju ekipy</label>
+        <input type="text" id="create-room-input" placeholder="np. EKIPA-TYCHY-99" autocomplete="off" required />
+
+        <label>Twoja ksywka / imię (Administrator)</label>
+        <input type="text" id="create-admin-name" placeholder="np. Michał" autocomplete="off" required />
+
+        <label>Twój prywatny kod Admina</label>
+        <input type="password" id="create-admin-code" placeholder="np. SZEF123" autocomplete="off" required />
+
+        <div id="create-error" class="error-msg hidden"></div>
+        <button type="submit" class="btn-primary full-width">Utwórz mapę i załaduj bary</button>
       </form>
     </div>
   </div>
 
-  <!-- Modal dodawania własnego baru -->
-  <div id="add-bar-modal" class="modal-backdrop hidden">
-    <div class="modal-card">
-      <h2>Dodaj lokal na mapie</h2>
-      <p class="muted">Lokal zostanie zapisany w Twojej prywatnej bazie.</p>
-      <form id="add-bar-form">
-        <label>Nazwa baru / lokalu</label>
-        <input type="text" id="new-bar-name" placeholder="np. Pub pod Browarem" required />
-        <label>Adres lub punkt orientacyjny</label>
-        <input type="text" id="new-bar-address" placeholder="np. al. Niepodległości 42" />
+  <!-- Modal dodawania / edycji baru -->
+  <div id="bar-modal" class="modal-backdrop hidden">
+    <div class="modal-card wide-modal">
+      <h2 id="bar-modal-title">Dodaj lokal w Tychach</h2>
+
+      <div class="geo-row">
+        <input type="text" id="geo-search-input" placeholder="Wyszukaj ulicę lub nazwę w Tychach..." />
+        <button type="button" id="geo-search-btn" class="btn-secondary">🔍 Szukaj</button>
+      </div>
+
+      <form id="bar-form">
+        <input type="hidden" id="bar-edit-id" />
+        <label>Nazwa baru / pubu</label>
+        <input type="text" id="bar-name-input" placeholder="np. Wielokran" required />
+
+        <label>Ulica / lokalizacja orientacyjna</label>
+        <input type="text" id="bar-address-input" placeholder="np. pl. św. Anny 4" required />
+
+        <label>Cechy lokalu (zaznacz pasujące)</label>
+        <div id="bar-modal-tags" class="tags-grid"></div>
+
         <div class="modal-actions">
-          <button type="button" id="cancel-add-bar" class="btn-secondary">Anuluj</button>
-          <button type="submit" class="btn-primary">Zapisz bar</button>
+          <button type="button" id="cancel-bar-modal" class="btn-secondary">Anuluj</button>
+          <button type="submit" class="btn-primary">Zapisz lokal</button>
         </div>
       </form>
     </div>
   </div>
 
-  <!-- Modal generowania skrótu SHA-256 dla GitHuba -->
-  <div id="hash-modal" class="modal-backdrop hidden">
-    <div class="modal-card">
-      <h2>Ukryj swój kod na GitHubie</h2>
-      <p class="muted">
-        Jeśli Twoje repozytorium na GitHubie jest publiczne, wygeneruj tutaj skrót SHA-256 swojego hasła i wklej go w pliku <code>app.js</code> w polu <code>ACCESS_CODE_SHA256</code> (a pole <code>ACCESS_CODE</code> zostaw puste).
-      </p>
-      <form id="hash-form">
-        <label>Wpisz nowe tajne hasło / kod</label>
-        <input type="text" id="hash-pin-input" placeholder="np. MojeTajneHaslo99" required />
-        <button type="submit" class="btn-primary full-width">Generuj skrót SHA-256</button>
+  <!-- Modal tworzenia nowej ustawki -->
+  <div id="meetup-modal" class="modal-backdrop hidden">
+    <div class="modal-card wide-modal">
+      <h2>🍻 Nowa ustawka ekipy</h2>
+      <p class="muted">Wybierz datę i zaznacz 2–4 lokale pod głosowanie.</p>
+      <form id="meetup-form">
+        <label>Nazwa wyjścia / okazja</label>
+        <input type="text" id="meetup-title-input" placeholder="np. Piątkowe piwko na mieście" required />
+
+        <label>Kiedy się widzimy?</label>
+        <input type="text" id="meetup-time-input" placeholder="np. Piątek, godz. 20:00" required />
+
+        <label>Wybierz propozycje barów (min. 2)</label>
+        <div id="meetup-bars-picker" class="checklist-box"></div>
+
+        <div class="modal-actions">
+          <button type="button" id="cancel-meetup-modal" class="btn-secondary">Anuluj</button>
+          <button type="submit" class="btn-primary">Opublikuj ustawkę</button>
+        </div>
       </form>
-      <textarea id="hash-output" class="code-box hidden" rows="3" readonly></textarea>
-      <div class="modal-actions">
-        <button type="button" id="close-hash-modal" class="btn-secondary">Zamknij</button>
-      </div>
     </div>
   </div>
 
@@ -70,58 +126,89 @@
     <div class="brand">
       <span class="brand-icon">🍺</span>
       <div>
-        <strong>Moje Tyskie Bary</strong>
-        <span id="sync-status" class="status-pill">Ładowanie...</span>
+        <strong>Tyskie Bary</strong>
+        <span id="sync-status" class="status-pill">Łączenie...</span>
       </div>
     </div>
     <div class="topbar-actions">
-      <button id="locate-btn" class="btn-secondary" title="Pokaż moją pozycję">📍 Blisko mnie</button>
+      <button id="mobile-view-btn" class="btn-secondary mobile-only">🗺️ Pełna mapa</button>
+      <button id="locate-btn" class="btn-secondary" title="Pokaż moją pozycję">📍</button>
       <button id="add-bar-btn" class="btn-primary">➕ Dodaj bar</button>
-      <button id="export-btn" class="btn-secondary" title="Pobierz kopię swoich ocen do pliku JSON">⬇️ Kopia</button>
-      <button id="import-btn" class="btn-secondary" title="Wgraj kopię ocen z pliku JSON">⬆️ Wgraj</button>
-      <input type="file" id="import-file-input" accept=".json" class="hidden" />
-      <button id="open-hash-btn" class="btn-secondary" title="Zaszyfruj kod dostępu pod GitHuba">🔑</button>
-      <button id="refresh-btn" class="btn-secondary" title="Odśwież bary z OpenStreetMap">🔄</button>
-      <button id="logout-btn" class="btn-secondary" title="Zablokuj aplikację">🔒 Zablokuj</button>
+      <button id="sync-btn" class="btn-secondary" title="Odśwież dane z chmury">🔄</button>
+      <div class="user-chip">
+        <span id="current-user-badge">Gość</span>
+        <button id="logout-btn" class="btn-link">Wyloguj</button>
+      </div>
     </div>
   </header>
 
-  <!-- Pasek informacyjny podczas wskazywania nowego baru -->
-  <div id="add-mode-banner" class="add-banner hidden">
-    <span>🎯 Kliknij w wybrane miejsce na mapie Tychów, aby postawić nowy bar.</span>
-    <button id="cancel-mode-btn" class="btn-secondary">Anuluj</button>
+  <!-- Pasek wskazywania punktu na mapie -->
+  <div id="pin-banner" class="add-banner hidden">
+    <span id="pin-banner-text">🎯 Kliknij miejsce na mapie Tychów, aby wskazać lokal.</span>
+    <button id="cancel-pin-btn" class="btn-secondary small">Anuluj</button>
   </div>
 
   <!-- Główny układ: panel boczny + mapa -->
-  <main class="layout">
+  <main id="main-layout" class="layout">
     <aside class="sidebar">
-      <!-- Widok listy barów -->
-      <div id="list-view">
-        <div class="filters">
-          <input type="search" id="search-input" placeholder="Szukaj baru lub ulicy w Tychach..." />
-          <div class="filter-row">
-            <select id="filter-select">
-              <option value="all">Wszystkie lokale</option>
-              <option value="rated">Ocenione przeze mnie</option>
-              <option value="wishlist">📌 Chcę odwiedzić</option>
-              <option value="unrated">Jeszcze nieodwiedzone</option>
-            </select>
-            <select id="sort-select">
-              <option value="overall">Moja najwyższa ocena</option>
-              <option value="piwo">Najlepsze piwo</option>
-              <option value="cena">Najlepsza cena</option>
-              <option value="jedzenie">Najlepsze jedzenie</option>
-              <option value="lokalizacja">Najlepsza lokalizacja</option>
-              <option value="klimat">Najlepszy klimat</option>
-              <option value="name">Alfabetycznie (A–Z)</option>
-            </select>
-          </div>
-        </div>
-        <div id="bar-list" class="bar-list"></div>
-      </div>
+      <!-- Zakładki nawigacji -->
+      <nav class="nav-tabs">
+        <button class="nav-tab active" data-tab="bars">🍺 Bary</button>
+        <button class="nav-tab" data-tab="meetup">
+          📅 Ustawka <span id="meetup-badge" class="dot hidden"></span>
+        </button>
+        <button class="nav-tab" data-tab="stats">🏆 Statystyki</button>
+        <button class="nav-tab" data-tab="crew">⚙️ Ekipa</button>
+      </nav>
 
-      <!-- Widok szczegółów i prywatnej oceny baru -->
-      <div id="detail-view" class="detail-view hidden"></div>
+      <!-- ZAKŁADKA 1: BARY I OCENY -->
+      <section id="tab-bars" class="tab-panel">
+        <div id="list-view" class="panel-scroll-wrap">
+          <div class="filters">
+            <input type="search" id="search-input" placeholder="Szukaj pubu lub ulicy w Tychach..." />
+            <div class="filter-row">
+              <select id="filter-select">
+                <option value="all">Wszystkie bary</option>
+                <option value="rated">⭐ Ocenione przez ekipę</option>
+                <option value="wishlist">📌 Chcemy przetestować</option>
+                <option value="unrated">🆕 Jeszcze bez ocen</option>
+              </select>
+              <select id="sort-select">
+                <option value="overall">Najwyższa średnia</option>
+                <option value="cheapest_beer">Najtańsze piwo 0,5 l</option>
+                <option value="wishlist_count">Najwięcej chętnych</option>
+                <option value="piwo">Najlepsze piwo</option>
+                <option value="drinki">Najlepsze drinki/shoty</option>
+                <option value="cena">Najlepsza cena/jakość</option>
+                <option value="jedzenie">Najlepsze jedzenie</option>
+                <option value="lokalizacja">Najlepsza lokalizacja</option>
+                <option value="klimat">Najlepszy klimat</option>
+                <option value="name">Alfabetycznie (A–Z)</option>
+              </select>
+            </div>
+            <div id="tag-filters" class="tag-chips-row"></div>
+          </div>
+          <div id="bar-list" class="bar-list"></div>
+        </div>
+
+        <div id="detail-view" class="detail-view hidden"></div>
+      </section>
+
+      <!-- ZAKŁADKA 2: USTAWKA WIECZORNA -->
+      <section id="tab-meetup" class="tab-panel hidden">
+        <div id="meetup-content" class="section-body"></div>
+      </section>
+
+      <!-- ZAKŁADKA 3: STATYSTYKI EKIPY -->
+      <section id="tab-stats" class="tab-panel hidden">
+        <div id="stats-content" class="section-body"></div>
+      </section>
+
+      <!-- ZAKŁADKA 4: EKIPA I PANEL ADMINA -->
+      <section id="tab-crew" class="tab-panel hidden">
+        <div id="crew-content" class="section-body"></div>
+        <input type="file" id="import-backup-input" accept=".json" class="hidden" />
+      </section>
     </aside>
 
     <section class="map-wrapper">
@@ -130,6 +217,6 @@
   </main>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <script src="app.js?v=4"></script>
+  <script src="app.js?v=5"></script>
 </body>
 </html>
