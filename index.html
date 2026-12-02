@@ -3,9 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#181b22" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
   <title>Tyskie Bary – Mapa Ekipy</title>
+  <link rel="manifest" href="manifest.json" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  <link rel="stylesheet" href="style.css?v=8" />
+  <link rel="stylesheet" href="style.css?v=9" />
 </head>
 <body>
   <!-- Ekran logowania i tworzenia nowej mapy ekipy -->
@@ -15,11 +18,10 @@
       <h1>Tyskie Bary</h1>
       <p class="muted">Wspólna mapa pubów, ocen i ustawek w Tychach.</p>
 
-      <!-- Konfiguracja adresu bazy (widoczna tylko gdy brak FIREBASE_DB_URL w app.js) -->
       <div id="db-setup-box" class="setup-alert hidden">
         <strong>⚙️ Podłącz darmową bazę Firebase</strong>
         <p class="muted small-text">
-          Wklej adres <code>https://...firebasedatabase.app</code> (najlepiej wpisz go też na stałe w 5. linijce pliku <code>app.js</code> na GitHubie).
+          Wklej adres <code>https://...firebasedatabase.app</code>.
         </p>
         <input type="url" id="db-url-input" placeholder="https://twoja-baza.europe-west1.firebasedatabase.app" />
         <div class="setup-actions">
@@ -28,13 +30,11 @@
         </div>
       </div>
 
-      <!-- Przełącznik: Logowanie / Nowa ekipa -->
       <div class="auth-tabs">
         <button type="button" id="switch-login-btn" class="auth-tab active">🔑 Wejdź z kodem</button>
         <button type="button" id="switch-create-btn" class="auth-tab">🚀 Załóż nową ekipę</button>
       </div>
 
-      <!-- Formularz logowania -->
       <form id="login-form">
         <div id="invite-room-info" class="invite-pill hidden">
           <span id="invite-status-label">✅ Zaproszenie ekipy aktywne</span>
@@ -57,7 +57,6 @@
         <button type="submit" id="login-submit-btn" class="btn-primary full-width">Wejdź do mapy</button>
       </form>
 
-      <!-- Formularz pierwszego utworzenia pokoju przez Admina -->
       <form id="create-room-form" class="hidden">
         <label>Wymyśl wspólne hasło pokoju ekipy</label>
         <input type="text" id="create-room-input" placeholder="np. EKIPA-TYCHY-99" autocomplete="off" required />
@@ -221,9 +220,8 @@
   </main>
 
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <script src="app.js?v=8"></script>
-
-<script>
+  <script src="app.js?v=9"></script>
+  <script>
     if (location.search.includes("qa=1")) {
       const s = document.createElement("script");
       s.src = "qa-bot.js?v=" + Date.now();
