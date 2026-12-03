@@ -141,6 +141,9 @@
       <button id="map-theme-btn" class="btn-secondary" title="Przełącz tryb mapy Jasna / Nocna">☀️ Jasna</button>
       <button id="locate-btn" class="btn-secondary" title="Oblicz dystans pieszy z Twojej pozycji">📍 Blisko mnie</button>
       <button id="wheel-top-btn" class="btn-secondary" title="Koło Fortuny – wylosuj bar na wieczór">🎲 Losuj</button>
+      <button id="activity-top-btn" class="btn-secondary" title="Tablica aktywności – co nowego w ekipie">
+        🔔 Nowości <span id="activity-unread-badge" class="unread-count hidden">0</span>
+      </button>
       <button id="add-bar-btn" class="btn-primary">➕ Dodaj bar</button>
       <button id="sync-btn" class="btn-secondary" title="Odśwież dane z chmury">🔄</button>
       <div class="user-chip">
@@ -237,6 +240,7 @@
   <script src="https://unpkg.com/leaflet.markercluster@1.5.3/dist/leaflet.markercluster.js"></script>
   <script src="app.js?v=10"></script>
   <script src="party-tools.js?v=11"></script>
+  <script src="crew-life.js?v=12"></script>
   <script>
     if (location.search.includes("qa=1")) {
       const s = document.createElement("script");
