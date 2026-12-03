@@ -140,6 +140,7 @@
       <button id="mobile-view-btn" class="btn-secondary mobile-only">🗺️ Pełna mapa</button>
       <button id="map-theme-btn" class="btn-secondary" title="Przełącz tryb mapy Jasna / Nocna">☀️ Jasna</button>
       <button id="locate-btn" class="btn-secondary" title="Oblicz dystans pieszy z Twojej pozycji">📍 Blisko mnie</button>
+      <button id="wheel-top-btn" class="btn-secondary" title="Koło Fortuny – wylosuj bar na wieczór">🎲 Losuj</button>
       <button id="add-bar-btn" class="btn-primary">➕ Dodaj bar</button>
       <button id="sync-btn" class="btn-secondary" title="Odśwież dane z chmury">🔄</button>
       <div class="user-chip">
@@ -160,10 +161,13 @@
     <aside class="sidebar">
       <nav class="nav-tabs">
         <button class="nav-tab active" data-tab="bars">🍺 Bary</button>
+        <button class="nav-tab" data-tab="crawl">
+          🗺️ Szlak <span id="crawl-badge" class="dot hidden"></span>
+        </button>
         <button class="nav-tab" data-tab="meetup">
           📅 Ustawka <span id="meetup-badge" class="dot hidden"></span>
         </button>
-        <button class="nav-tab" data-tab="stats">🏆 Statystyki</button>
+        <button class="nav-tab" data-tab="stats">🏆 Top</button>
         <button class="nav-tab" data-tab="crew">⚙️ Ekipa</button>
       </nav>
 
@@ -202,17 +206,22 @@
         <div id="detail-view" class="detail-view hidden"></div>
       </section>
 
-      <!-- ZAKŁADKA 2: USTAWKA WIECZORNA -->
+      <!-- ZAKŁADKA 2: TYSKI PUB CRAWL (SZLAK PIWNY) -->
+      <section id="tab-crawl" class="tab-panel hidden">
+        <div id="crawl-content" class="section-body"></div>
+      </section>
+
+      <!-- ZAKŁADKA 3: USTAWKA WIECZORNA -->
       <section id="tab-meetup" class="tab-panel hidden">
         <div id="meetup-content" class="section-body"></div>
       </section>
 
-      <!-- ZAKŁADKA 3: STATYSTYKI EKIPY -->
+      <!-- ZAKŁADKA 4: STATYSTYKI EKIPY -->
       <section id="tab-stats" class="tab-panel hidden">
         <div id="stats-content" class="section-body"></div>
       </section>
 
-      <!-- ZAKŁADKA 4: EKIPA I PANEL ADMINA -->
+      <!-- ZAKŁADKA 5: EKIPA I PANEL ADMINA -->
       <section id="tab-crew" class="tab-panel hidden">
         <div id="crew-content" class="section-body"></div>
         <input type="file" id="import-backup-input" accept=".json" class="hidden" />
@@ -227,6 +236,7 @@
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="https://unpkg.com/leaflet.markercluster@1.5.3/dist/leaflet.markercluster.js"></script>
   <script src="app.js?v=10"></script>
+  <script src="party-tools.js?v=11"></script>
   <script>
     if (location.search.includes("qa=1")) {
       const s = document.createElement("script");
