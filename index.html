@@ -8,7 +8,9 @@
   <title>Tyskie Bary – Mapa Ekipy</title>
   <link rel="manifest" href="manifest.json" />
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-  <link rel="stylesheet" href="style.css?v=9" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.css" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet.markercluster@1.5.3/dist/MarkerCluster.Default.css" />
+  <link rel="stylesheet" href="style.css?v=10" />
 </head>
 <body>
   <!-- Ekran logowania i tworzenia nowej mapy ekipy -->
@@ -16,13 +18,11 @@
     <div class="modal-card auth-card">
       <div class="logo-big">🍻</div>
       <h1>Tyskie Bary</h1>
-      <p class="muted">Wspólna mapa pubów, ocen i ustawek w Tychach.</p>
+      <p class="muted">Wspólna mapa pubów, ocen, szlaków i ustawek w Tychach.</p>
 
       <div id="db-setup-box" class="setup-alert hidden">
         <strong>⚙️ Podłącz darmową bazę Firebase</strong>
-        <p class="muted small-text">
-          Wklej adres <code>https://...firebasedatabase.app</code>.
-        </p>
+        <p class="muted small-text">Wklej adres <code>https://...firebasedatabase.app</code>.</p>
         <input type="url" id="db-url-input" placeholder="https://twoja-baza.europe-west1.firebasedatabase.app" />
         <div class="setup-actions">
           <button type="button" id="save-db-url-btn" class="btn-primary small">Zapisz adres bazy</button>
@@ -106,7 +106,7 @@
   <div id="meetup-modal" class="modal-backdrop hidden">
     <div class="modal-card wide-modal">
       <h2>🍻 Nowa ustawka ekipy</h2>
-      <p class="muted">Wybierz datę i zaznacz 2–4 lokale pod głosowanie.</p>
+      <p class="muted">Wybierz datę i zaznacz min. 2 lokale pod głosowanie.</p>
       <form id="meetup-form">
         <label>Nazwa wyjścia / okazja</label>
         <input type="text" id="meetup-title-input" placeholder="np. Piątkowe piwko na mieście" required />
@@ -125,108 +125,24 @@
     </div>
   </div>
 
-  <!-- Górny pasek nawigacji -->
-  <header class="topbar">
-    <div class="brand">
-      <span class="brand-icon">🍺</span>
-      <div>
-        <strong>Tyskie Bary</strong>
-        <span id="sync-status" class="status-pill">Łączenie...</span>
+  <!-- Modal Koła Fortuny (Losowanie baru) -->
+  <div id="roulette-modal" class="modal-backdrop hidden">
+    <div class="modal-card wide-modal">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <h2>🎲 Koło Fortuny – Gdzie idziemy?</h2>
+        <button type="button" id="close-roulette-btn" class="btn-secondary small">✕</button>
       </div>
-    </div>
-    <div class="topbar-actions">
-      <button id="mobile-view-btn" class="btn-secondary mobile-only">🗺️ Pełna mapa</button>
-      <button id="locate-btn" class="btn-secondary" title="Pokaż moją pozycję">📍</button>
-      <button id="add-bar-btn" class="btn-primary">➕ Dodaj bar</button>
-      <button id="sync-btn" class="btn-secondary" title="Odśwież dane z chmury">🔄</button>
-      <div class="user-chip">
-        <span id="current-user-badge">Gość</span>
-        <button id="logout-btn" class="btn-link">Wyloguj</button>
-      </div>
-    </div>
-  </header>
+      <p class="muted small-text">Nie możecie się zdecydować? Ustawcie warunki i wylosujcie lokal na dzisiejszy wypad.</p>
 
-  <!-- Pasek wskazywania punktu na mapie -->
-  <div id="pin-banner" class="add-banner hidden">
-    <span id="pin-banner-text">🎯 Kliknij miejsce na mapie Tychów, aby wskazać lokal.</span>
-    <button id="cancel-pin-btn" class="btn-secondary small">Anuluj</button>
-  </div>
-
-  <!-- Główny układ: panel boczny + mapa -->
-  <main id="main-layout" class="layout">
-    <aside class="sidebar">
-      <nav class="nav-tabs">
-        <button class="nav-tab active" data-tab="bars">🍺 Bary</button>
-        <button class="nav-tab" data-tab="meetup">
-          📅 Ustawka <span id="meetup-badge" class="dot hidden"></span>
-        </button>
-        <button class="nav-tab" data-tab="stats">🏆 Statystyki</button>
-        <button class="nav-tab" data-tab="crew">⚙️ Ekipa</button>
-      </nav>
-
-      <!-- ZAKŁADKA 1: BARY I OCENY -->
-      <section id="tab-bars" class="tab-panel">
-        <div id="list-view" class="panel-scroll-wrap">
-          <div class="filters">
-            <input type="search" id="search-input" placeholder="Szukaj pubu lub ulicy w Tychach..." />
-            <div class="filter-row">
-              <select id="filter-select">
-                <option value="all">Wszystkie lokale</option>
-                <option value="rated">⭐ Ocenione przez ekipę</option>
-                <option value="wishlist">📌 Chcemy przetestować</option>
-                <option value="unrated">🆕 Jeszcze bez ocen</option>
-              </select>
-              <select id="sort-select">
-                <option value="overall">Najwyższa średnia</option>
-                <option value="cheapest_beer">Najtańsze piwo 0,5 l</option>
-                <option value="wishlist_count">Najwięcej chętnych</option>
-                <option value="piwo">Najlepsze piwo</option>
-                <option value="drinki">Najlepsze drinki/shoty</option>
-                <option value="cena">Najlepsza cena/jakość</option>
-                <option value="jedzenie">Najlepsze jedzenie</option>
-                <option value="lokalizacja">Najlepsza lokalizacja</option>
-                <option value="klimat">Najlepszy klimat</option>
-                <option value="name">Alfabetycznie (A–Z)</option>
-              </select>
-            </div>
-            <div id="tag-filters" class="tag-chips-row"></div>
-          </div>
-          <div id="bar-list" class="bar-list"></div>
+      <div class="filter-row">
+        <div>
+          <label>Pula lokali</label>
+          <select id="roulette-pool-select">
+            <option value="all">Wszystkie lokale w bazie</option>
+            <option value="wishlist">📌 Tylko „Chcemy przetestować”</option>
+            <option value="unrated">🆕 Tylko nieodwiedzone</option>
+            <option value="top">⭐ Tylko pewniaki (średnia 4.0+)</option>
+          </select>
         </div>
-
-        <div id="detail-view" class="detail-view hidden"></div>
-      </section>
-
-      <!-- ZAKŁADKA 2: USTAWKA WIECZORNA -->
-      <section id="tab-meetup" class="tab-panel hidden">
-        <div id="meetup-content" class="section-body"></div>
-      </section>
-
-      <!-- ZAKŁADKA 3: STATYSTYKI EKIPY -->
-      <section id="tab-stats" class="tab-panel hidden">
-        <div id="stats-content" class="section-body"></div>
-      </section>
-
-      <!-- ZAKŁADKA 4: EKIPA I PANEL ADMINA -->
-      <section id="tab-crew" class="tab-panel hidden">
-        <div id="crew-content" class="section-body"></div>
-        <input type="file" id="import-backup-input" accept=".json" class="hidden" />
-      </section>
-    </aside>
-
-    <section class="map-wrapper">
-      <div id="map"></div>
-    </section>
-  </main>
-
-  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-  <script src="app.js?v=9"></script>
-  <script>
-    if (location.search.includes("qa=1")) {
-      const s = document.createElement("script");
-      s.src = "qa-bot.js?v=" + Date.now();
-      document.body.appendChild(s);
-    }
-  </script>
-</body>
-</html>
+        <div>
+          <label>
