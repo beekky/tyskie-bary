@@ -1,5 +1,5 @@
 // ============================================================================
-// KONFIGURACJA (ADRES TWOJEJ BAZY FIREBASE JEST JUŻ WPISANY NA STAŁE)
+// KONFIGURACJA (ADRES TWOJEJ BAZY FIREBASE WPISANY NA STAŁE)
 // ============================================================================
 const CONFIG = {
   FIREBASE_DB_URL: "https://tyskie-bary-default-rtdb.europe-west1.firebasedatabase.app",
@@ -8,12 +8,12 @@ const CONFIG = {
   DEFAULT_ZOOM: 13,
 
   MIN_BEER_PRICE: 5,
-  MAX_BEER_PRICE: 60
+  MAX_BEER_PRICE: 60,
+  CHECKIN_TTL_MS: 3 * 60 * 60 * 1000 // 3 godziny ważności statusu "Siedzę tu teraz!"
 };
 
 const DEFAULT_HUB_KEY = "_default_hub";
 
-// 6 kategorii oceniania (Drinki oraz Jedzenie są opcjonalne – wartość 0 nie obniża średniej)
 const CATEGORIES = [
   { key: "cena",        label: "💰 Cena i opłacalność", short: "Cena",        optional: false },
   { key: "piwo",        label: "🍺 Piwo / wybór",       short: "Piwo",        optional: false },
@@ -89,11 +89,9 @@ const STARTER_TYCHY_BARS = {
   }
 };
 
-// Czarna lista jadłodajni, barów mlecznych, kebabów i sieciówek (ma zawsze priorytet nad słowem "bar"!)
 const DAYTIME_OR_FASTFOOD_RE =
   /\b(mleczn\w*|stołówk\w*|stolowk\w*|jadłodajni\w*|jadlodajni\w*|obiad\w*\s+domow\w*|kuchni\w*\s+domow\w*|kebab\w*|kebap\w*|gyros\w*|shoarm\w*|cukierni\w*|piekarni\w*|lodziarni\w*|kawiarni\w*|herbaciarni\w*|mcdonald\w*|kfc|burger\s+king|subway|max\s+premium|starbucks|costa\s+coffee|żabka|zabka|apteka|sklep|hotel\b)\b/i;
 
-// Jednoznaczne słowa kluczowe prawdziwego pubu/browaru (bez wieloznacznego słowa "bar")
 const DEFINITE_PUB_OVERRIDE_RE =
   /\b(pub|browar|piwiarni\w*|wielokran|multitap|taproom|drink\s*bar|shot\s*bar|koktajl\w*|cocktail\w*|winiarni\w*|klub\s+muzyczny|kręgielni\w*|kregielni\w*|bilard\w*)\b/i;
 
@@ -107,7 +105,8 @@ const STORAGE_KEYS = {
   LAST_ROOM: "tychy_crew_last_room_id",
   SESSION: "tychy_crew_session_v5",
   LOCAL_ROOMS: "tychy_crew_local_rooms_v5",
-  ADMIN_VAULT: "tychy_admin_codes_vault_v9"
+  ADMIN_VAULT: "tychy_admin_codes_vault_v9",
+  MAP_THEME: "tychy_map_theme_v10"
 };
 
 const memoryFallbackStorage = {};
@@ -135,7 +134,6 @@ function safeStorageRemove(key) {
   } catch (_) {}
 }
 
-// Prywatny sejf kodów wyłącznie w przeglądarce Admina (w Firebase nie przechowujemy jawnych kodów PIN)
 function saveCodeInAdminVault(roomId, userId, rawCode) {
   if (!roomId || !userId || !rawCode) return;
   try {
@@ -165,7 +163,12 @@ function formatZl(num) {
 // STAN APLIKACJI
 // ============================================================================
 let map;
+let activeTileLayer = null;
+let currentMapTheme = "dark";
 let markersLayer;
+let userGpsMarker = null;
+let userCoords = null; // { lat, lng }
+
 let runtimeDbUrl = "";
 let activeRoomId = "";
 let pendingInviteCode = "";
@@ -177,16 +180,18 @@ let roomData = {
   bars: {},
   ratings: {},
   wishlist: {},
+  checkins: {},
   meetup: null
 };
 
 let activeTab = "bars";
 let selectedBarId = null;
 let activeTagFilters = new Set();
-let pinPickMode = null;
+let pinPickMode = null; // null | "new_bar" | "move_bar" | "manual_gps"
 let pendingCoords = null;
 let movingBarId = null;
 let syncIntervalId = null;
+let checkinTickerId = null;
 let googleImportCandidates = [];
 
 let mutationVersion = 0;
@@ -205,6 +210,14 @@ document.addEventListener("DOMContentLoaded", async () => {
   renderTagFilterChips();
   bindEvents();
   checkDbSetupUI();
+
+  // Zegar odświeżający pozostały czas aktywnych check-inów co 45 sekund
+  checkinTickerId = setInterval(() => {
+    if (currentUser && !document.hidden) {
+      renderBarsTab();
+      if (selectedBarId) openBarDetail(selectedBarId, false);
+    }
+  }, 45000);
 
   if (pendingInviteToken) {
     await executeInviteTokenLogin(pendingInviteToken);
@@ -376,6 +389,291 @@ async function copyTextSafe(text) {
 }
 
 // ============================================================================
+// 1. CIEMNY / JASNY TRYB MAPY + KLASTRY + 2. DYSTANS PIESZY „BLISKO MNIE”
+// ============================================================================
+function initMap() {
+  map = L.map("map").setView(CONFIG.TYCHY_CENTER, CONFIG.DEFAULT_ZOOM);
+
+  const savedTheme = safeStorageGet(STORAGE_KEYS.MAP_THEME) || "dark";
+  applyMapTheme(savedTheme === "light" ? "light" : "dark");
+
+  if (typeof L.markerClusterGroup === "function") {
+    markersLayer = L.markerClusterGroup({
+      maxClusterRadius: 42,
+      disableClusteringAtZoom: 17,
+      spiderfyOnMaxZoom: true,
+      showCoverageOnHover: false,
+      iconCreateFunction: (cluster) => {
+        const childMarkers = cluster.getAllChildMarkers();
+        const hasLive = childMarkers.some((m) => Boolean(m.options && m.options.hasLiveCheckin));
+        const count = cluster.getChildCount();
+        const cls = hasLive ? "custom-cluster cluster-has-live" : "custom-cluster";
+        const label = hasLive ? `🍻${count}` : `${count}`;
+        return L.divIcon({
+          html: `<div class="${cls}">${label}</div>`,
+          className: "",
+          iconSize: [38, 38],
+          iconAnchor: [19, 19]
+        });
+      }
+    });
+  } else {
+    markersLayer = L.layerGroup();
+  }
+  map.addLayer(markersLayer);
+
+  map.on("click", async (e) => {
+    if (!pinPickMode || !currentUser) return;
+
+    if (pinPickMode === "manual_gps") {
+      setPinPickMode(null);
+      setUserCoords(e.latlng.lat, e.latlng.lng, true);
+      return;
+    }
+
+    if (pinPickMode === "move_bar" && movingBarId) {
+      if (roomData.bars[movingBarId]) {
+        roomData.bars[movingBarId].lat = e.latlng.lat;
+        roomData.bars[movingBarId].lng = e.latlng.lng;
+      }
+      setPinPickMode(null);
+      renderEverything(false);
+      await dbWritePath(activeRoomId, `bars/${movingBarId}`, "PATCH", {
+        lat: e.latlng.lat,
+        lng: e.latlng.lng
+      });
+      await syncRoomFromCloud(false);
+      return;
+    }
+
+    if (pinPickMode === "new_bar") {
+      pendingCoords = { lat: e.latlng.lat, lng: e.latlng.lng };
+      setPinPickMode(null);
+      openBarModal(null, "Odczytywanie ulicy...");
+
+      try {
+        const res = await fetch(
+          `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${e.latlng.lat}&lon=${e.latlng.lng}&zoom=18&addressdetails=1`
+        );
+        if (res.ok) {
+          const info = await res.json();
+          const nameInput = document.getElementById("bar-name-input");
+          const addrInput = document.getElementById("bar-address-input");
+          if (info.name && !nameInput.value) nameInput.value = info.name;
+          const a = info.address || {};
+          const street = [a.road || a.pedestrian, a.house_number].filter(Boolean).join(" ");
+          addrInput.value = street || "Tychy";
+        }
+      } catch (_) {
+        document.getElementById("bar-address-input").value = "Tychy";
+      }
+    }
+  });
+}
+
+function applyMapTheme(theme) {
+  currentMapTheme = theme === "light" ? "light" : "dark";
+  document.body.dataset.mapTheme = currentMapTheme;
+  safeStorageSet(STORAGE_KEYS.MAP_THEME, currentMapTheme);
+
+  if (activeTileLayer && map) {
+    map.removeLayer(activeTileLayer);
+  }
+
+  if (currentMapTheme === "dark") {
+    activeTileLayer = L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
+      subdomains: "abcd",
+      maxZoom: 20,
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OSM</a> &copy; <a href="https://carto.com/attributions">CARTO</a>'
+    });
+  } else {
+    activeTileLayer = L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 19,
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
+    });
+  }
+
+  if (map) {
+    activeTileLayer.addTo(map);
+  }
+
+  const themeBtn = document.getElementById("map-theme-btn");
+  if (themeBtn) {
+    themeBtn.textContent = currentMapTheme === "dark" ? "☀️ Jasna" : "🌙 Nocna";
+    themeBtn.title = currentMapTheme === "dark"
+      ? "Przełącz na jasną mapę dzienną"
+      : "Przełącz na ciemną mapę nocną";
+  }
+}
+
+function setUserCoords(lat, lng, autoSortNearest = true) {
+  userCoords = { lat: Number(lat), lng: Number(lng) };
+
+  const gpsIcon = L.divIcon({
+    className: "",
+    html: `<div class="user-gps-dot" title="Twoja pozycja"></div>`,
+    iconSize: [16, 16],
+    iconAnchor: [8, 8]
+  });
+
+  if (userGpsMarker) {
+    userGpsMarker.setLatLng([userCoords.lat, userCoords.lng]);
+  } else if (map) {
+    userGpsMarker = L.marker([userCoords.lat, userCoords.lng], {
+      icon: gpsIcon,
+      zIndexOffset: 1500
+    }).addTo(map).bindTooltip("📍 Tu jesteś teraz", { direction: "top", offset: [0, -8] });
+  }
+
+  const locBtn = document.getElementById("locate-btn");
+  if (locBtn) locBtn.classList.add("active-gps");
+
+  if (map) {
+    map.flyTo([userCoords.lat, userCoords.lng], 15, { duration: 0.6 });
+  }
+
+  if (autoSortNearest) {
+    const sortEl = document.getElementById("sort-select");
+    if (sortEl) sortEl.value = "nearest";
+  }
+
+  renderEverything(false);
+}
+
+function requestUserLocation(autoSortNearest = true) {
+  const locBtn = document.getElementById("locate-btn");
+  if (!navigator.geolocation) {
+    setPinPickMode("manual_gps", "📍 Twoja przeglądarka nie ma GPS – kliknij na mapie miejsce, w którym stoisz.");
+    return;
+  }
+
+  if (locBtn) locBtn.textContent = "⏳ GPS...";
+
+  navigator.geolocation.getCurrentPosition(
+    (pos) => {
+      if (locBtn) locBtn.textContent = "📍 Blisko mnie";
+      setUserCoords(pos.coords.latitude, pos.coords.longitude, autoSortNearest);
+    },
+    () => {
+      if (locBtn) locBtn.textContent = "📍 Blisko mnie";
+      setPinPickMode(
+        "manual_gps",
+        "📍 Odmowa dostępu do GPS – kliknij punkt na mapie Tychów, z którego liczyć dystans pieszy."
+      );
+    },
+    { enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 }
+  );
+}
+
+// Oblicza realistyczny dystans pieszy po ulicach (współczynnik 1.22x linii prostej, tempo 80 m/min)
+function computeWalkingMetrics(barLat, barLng) {
+  if (!userCoords) return null;
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const R = 6371000;
+  const dLat = toRad(barLat - userCoords.lat);
+  const dLng = toRad(barLng - userCoords.lng);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(userCoords.lat)) * Math.cos(toRad(barLat)) *
+    Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  const straightMeters = 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  const walkMeters = Math.max(10, Math.round((straightMeters * 1.22) / 5) * 5);
+  const walkMinutes = Math.max(1, Math.round(walkMeters / 80));
+
+  const distText = walkMeters < 1000
+    ? `${walkMeters} m`
+    : `${(walkMeters / 1000).toFixed(1)} km`;
+
+  return {
+    meters: walkMeters,
+    minutes: walkMinutes,
+    label: `${distText} • ${walkMinutes} min pieszo`
+  };
+}
+
+// ============================================================================
+// 3. STATUS NA ŻYWO „SIEDZĘ TU TERAZ! 🍻” (CHECK-IN NA 3 GODZINY)
+// ============================================================================
+function formatRemainingCheckin(expiresAt) {
+  const diffMs = Number(expiresAt) - Date.now();
+  if (diffMs <= 0) return "wygasło";
+  const totalMins = Math.ceil(diffMs / 60000);
+  const h = Math.floor(totalMins / 60);
+  const m = totalMins % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m} min`;
+}
+
+function getActiveCheckinsForBar(barId) {
+  const now = Date.now();
+  const barCheckins = (roomData.checkins && roomData.checkins[barId]) || {};
+  const list = [];
+
+  Object.entries(barCheckins).forEach(([uid, entry]) => {
+    if (!entry || !entry.expiresAt || Number(entry.expiresAt) <= now) return;
+    const member = roomData.users && roomData.users[uid];
+    if (!member) return;
+    list.push({
+      userId: uid,
+      userName: member.name || entry.userName || "Znajomy",
+      userAvatar: member.avatar || entry.userAvatar || "🍻",
+      startedAt: entry.startedAt || now,
+      expiresAt: Number(entry.expiresAt),
+      remainingLabel: formatRemainingCheckin(entry.expiresAt)
+    });
+  });
+
+  return list.sort((a, b) => b.expiresAt - a.expiresAt);
+}
+
+async function checkInAtBar(barId) {
+  if (!currentUser || !activeRoomId) return;
+  const now = Date.now();
+  const expiresAt = now + CONFIG.CHECKIN_TTL_MS;
+
+  if (!roomData.checkins) roomData.checkins = {};
+
+  // Jeśli użytkownik był zameldowany w innym pubie, przenieś go automatycznie do nowego miejsca
+  const previousBarIds = Object.keys(roomData.checkins).filter(
+    (otherId) => otherId !== barId && roomData.checkins[otherId] && roomData.checkins[otherId][currentUser.id]
+  );
+
+  for (const prevBarId of previousBarIds) {
+    delete roomData.checkins[prevBarId][currentUser.id];
+  }
+
+  const payload = {
+    userId: currentUser.id,
+    userName: currentUser.name,
+    userAvatar: currentUser.avatar || "🍺",
+    startedAt: now,
+    expiresAt
+  };
+
+  if (!roomData.checkins[barId]) roomData.checkins[barId] = {};
+  roomData.checkins[barId][currentUser.id] = payload;
+
+  // Natychmiastowe odświeżenie interfejsu (0 ms)
+  renderEverything(false);
+
+  for (const prevBarId of previousBarIds) {
+    await dbWritePath(activeRoomId, `checkins/${prevBarId}/${currentUser.id}`, "DELETE");
+  }
+  await dbWritePath(activeRoomId, `checkins/${barId}/${currentUser.id}`, "PUT", payload);
+  await syncRoomFromCloud(true);
+}
+
+async function checkOutFromBar(barId) {
+  if (!currentUser || !activeRoomId) return;
+  if (roomData.checkins && roomData.checkins[barId]) {
+    delete roomData.checkins[barId][currentUser.id];
+  }
+  renderEverything(false);
+  await dbWritePath(activeRoomId, `checkins/${barId}/${currentUser.id}`, "DELETE");
+  await syncRoomFromCloud(true);
+}
+
+// ============================================================================
 // KOMUNIKACJA Z BAZĄ FIREBASE (BEZ CACHE PRZEGLĄDARKI)
 // ============================================================================
 function normalizeRoomPayload(data) {
@@ -392,6 +690,7 @@ function normalizeRoomPayload(data) {
     bars: data.bars || {},
     ratings: data.ratings || {},
     wishlist: data.wishlist || {},
+    checkins: data.checkins || {},
     meetup: data.meetup || null
   };
 }
@@ -464,7 +763,6 @@ async function registerDefaultHubRoom(roomId) {
   } catch (_) {}
 }
 
-// Automatyczna migracja starszych jawnych kodów z Firebase do prywatnego sejfu Admina
 async function sanitizeLegacyPlaintextCodesInDb() {
   if (!currentUser || currentUser.role !== "admin" || !activeRoomId) return;
   for (const u of Object.values(roomData.users || {})) {
@@ -672,6 +970,7 @@ function finishLogin(user, initialRoomData) {
     bars: {},
     ratings: {},
     wishlist: {},
+    checkins: {},
     meetup: null
   };
 
@@ -710,7 +1009,6 @@ function logoutUser(msg = "") {
 
   if (syncIntervalId) clearInterval(syncIntervalId);
 
-  // Pełny reset widoku karty szczegółów po wylogowaniu
   const detailEl = document.getElementById("detail-view");
   const listEl = document.getElementById("list-view");
   const bannerEl = document.getElementById("pin-banner");
@@ -731,7 +1029,7 @@ function logoutUser(msg = "") {
 }
 
 // ============================================================================
-// IMPORT Z GOOGLE MAPS (POPRAWIONY FILTR BARÓW MLECZNYCH + POMOCNIK LINKÓW GOO.GL)
+// IMPORT Z GOOGLE MAPS
 // ============================================================================
 function injectTopbarGoogleButton() {
   const actions = document.querySelector(".topbar-actions");
@@ -920,7 +1218,6 @@ function buildGoogleImportModal() {
         <input type="file" id="gmaps-file-input" accept=".kml,.json,.geojson" class="hidden" />
       </div>
 
-      <!-- Pomocnik dla skróconych linków z aplikacji mobilnej maps.app.goo.gl -->
       <div id="gmaps-shortlink-helper" class="step-box hidden" style="border-color:var(--accent);">
         <strong style="color:#fbbf24;">📱 Wykryto skrócony link z telefonu (goo.gl)</strong>
         <p class="muted small-text">Wpisz nazwę tego lokalu w Tychach, aby automatycznie pobrać jego dokładną pinezkę:</p>
@@ -1068,10 +1365,10 @@ function buildGoogleImportModal() {
         roomData.bars[c.id] = barObj;
       });
 
-      await dbWritePath(activeRoomId, "bars", "PATCH", patchPayload);
       modal.classList.add("hidden");
       googleImportCandidates = [];
       renderEverything(false);
+      await dbWritePath(activeRoomId, "bars", "PATCH", patchPayload);
       await syncRoomFromCloud(false);
       switchSidebarTab("bars");
     } catch (err) {
@@ -1326,7 +1623,6 @@ function ingestGoogleCandidates(rawItems) {
     const catText = String(item.category || "").trim();
     const fullCheck = `${name} ${catText}`;
 
-    // Priorytet czarnej listy: "Bar Mleczny" lub "Kebab Bar" zostaje odznaczony mimo słowa "Bar"
     const isFastFoodOrCafe =
       DAYTIME_OR_FASTFOOD_RE.test(fullCheck) && !DEFINITE_PUB_OVERRIDE_RE.test(fullCheck);
     const isStrictBar = !isFastFoodOrCafe && STRICT_BAR_CAT_RE.test(fullCheck);
@@ -1615,62 +1911,8 @@ function pureJsSha256(ascii) {
 }
 
 // ============================================================================
-// MAPA I ZDARZENIA INTERFEJSU (PRZESUWANIE DOSTĘPNE DLA KAŻDEGO ZALOGOWANEGO!)
+// ZDARZENIA INTERFEJSU
 // ============================================================================
-function initMap() {
-  map = L.map("map").setView(CONFIG.TYCHY_CENTER, CONFIG.DEFAULT_ZOOM);
-
-  L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-    maxZoom: 19,
-    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
-  }).addTo(map);
-
-  markersLayer = L.layerGroup().addTo(map);
-
-  map.on("click", async (e) => {
-    if (!pinPickMode || !currentUser) return;
-
-    // Każdy zalogowany członek ekipy może przesunąć pinezkę lokalu
-    if (pinPickMode === "move_bar" && movingBarId) {
-      if (roomData.bars[movingBarId]) {
-        roomData.bars[movingBarId].lat = e.latlng.lat;
-        roomData.bars[movingBarId].lng = e.latlng.lng;
-      }
-      await dbWritePath(activeRoomId, `bars/${movingBarId}`, "PATCH", {
-        lat: e.latlng.lat,
-        lng: e.latlng.lng
-      });
-      setPinPickMode(null);
-      renderEverything(false);
-      await syncRoomFromCloud(false);
-      return;
-    }
-
-    if (pinPickMode === "new_bar") {
-      pendingCoords = { lat: e.latlng.lat, lng: e.latlng.lng };
-      setPinPickMode(null);
-      openBarModal(null, "Odczytywanie ulicy...");
-
-      try {
-        const res = await fetch(
-          `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${e.latlng.lat}&lon=${e.latlng.lng}&zoom=18&addressdetails=1`
-        );
-        if (res.ok) {
-          const info = await res.json();
-          const nameInput = document.getElementById("bar-name-input");
-          const addrInput = document.getElementById("bar-address-input");
-          if (info.name && !nameInput.value) nameInput.value = info.name;
-          const a = info.address || {};
-          const street = [a.road || a.pedestrian, a.house_number].filter(Boolean).join(" ");
-          addrInput.value = street || "Tychy";
-        }
-      } catch (_) {
-        document.getElementById("bar-address-input").value = "Tychy";
-      }
-    }
-  });
-}
-
 function setPinPickMode(mode, text = "") {
   pinPickMode = mode;
   const banner = document.getElementById("pin-banner");
@@ -1758,7 +2000,6 @@ function bindEvents() {
       const adminId = "u_admin";
       const adminHash = await sha256Hex("PIN_" + adminCode);
 
-      // Brak jawnego codePreview w bazie – kod Admina jest w 100% tajny
       const adminUser = {
         id: adminId,
         name: adminName,
@@ -1776,7 +2017,8 @@ function bindEvents() {
         users: { [adminId]: adminUser },
         bars: JSON.parse(JSON.stringify(STARTER_TYCHY_BARS)),
         ratings: {},
-        wishlist: {}
+        wishlist: {},
+        checkins: {}
       };
 
       await dbWritePath(newRoomId, "", "PUT", initialPayload);
@@ -1793,6 +2035,14 @@ function bindEvents() {
   document.getElementById("logout-btn").addEventListener("click", () => logoutUser());
   document.getElementById("sync-btn").addEventListener("click", () => syncRoomFromCloud(false));
 
+  // Przełącznik trybu nocnego / jasnego mapy
+  const mapThemeBtn = document.getElementById("map-theme-btn");
+  if (mapThemeBtn) {
+    mapThemeBtn.addEventListener("click", () => {
+      applyMapTheme(currentMapTheme === "dark" ? "light" : "dark");
+    });
+  }
+
   document.getElementById("mobile-view-btn").addEventListener("click", () => {
     const layout = document.getElementById("main-layout");
     const expanded = layout.classList.toggle("map-expanded");
@@ -1800,17 +2050,9 @@ function bindEvents() {
     setTimeout(() => map.invalidateSize(), 200);
   });
 
+  // Przycisk "Blisko mnie" (GPS + sortowanie po dystansie pieszym)
   document.getElementById("locate-btn").addEventListener("click", () => {
-    map.locate({ setView: true, maxZoom: 16 });
-  });
-
-  map.on("locationfound", (e) => {
-    L.circleMarker(e.latlng, {
-      radius: 8,
-      color: "#3b82f6",
-      fillColor: "#60a5fa",
-      fillOpacity: 0.9
-    }).addTo(map).bindPopup("Twoja pozycja").openPopup();
+    requestUserLocation(true);
   });
 
   document.getElementById("add-bar-btn").addEventListener("click", () => {
@@ -1837,7 +2079,13 @@ function bindEvents() {
 
   document.getElementById("search-input").addEventListener("input", renderBarsTab);
   document.getElementById("filter-select").addEventListener("change", renderBarsTab);
-  document.getElementById("sort-select").addEventListener("change", renderBarsTab);
+  document.getElementById("sort-select").addEventListener("change", (e) => {
+    if (e.target.value === "nearest" && !userCoords) {
+      requestUserLocation(true);
+      return;
+    }
+    renderBarsTab();
+  });
 
   document.getElementById("import-backup-input").addEventListener("change", handleImportBackup);
 
@@ -1956,21 +2204,21 @@ async function handleSaveBarForm(e) {
   };
 
   roomData.bars[id] = barPayload;
-  await dbWritePath(activeRoomId, `bars/${id}`, "PUT", barPayload);
   document.getElementById("bar-modal").classList.add("hidden");
   renderEverything(false);
-  await syncRoomFromCloud(false);
   switchSidebarTab("bars");
   openBarDetail(id, true);
+
+  await dbWritePath(activeRoomId, `bars/${id}`, "PUT", barPayload);
+  await syncRoomFromCloud(true);
 }
 
 // ============================================================================
-// PRZELICZANIE DANYCH I RENDEROWANIE WIDOKÓW
+// PRZELICZANIE DANYCH (OCENY + DYSTANS PIESZY + CHECK-INY NA ŻYWO)
 // ============================================================================
 function getEnrichedBars() {
   return Object.values(roomData.bars || {}).map((bar) => {
     const revMap = roomData.ratings[bar.id] || {};
-    // Oceny (nawet po usunięciu członka z ekipy) zostają zachowane w średniej lokalu
     const reviews = Object.entries(revMap).map(([uid, r]) => ({
       ...r,
       userId: uid,
@@ -1992,12 +2240,17 @@ function getEnrichedBars() {
       ? Math.max(...validUserAvgs) - Math.min(...validUserAvgs)
       : 0;
 
-    // Lista "Chcę tu iść" uwzględnia wyłącznie aktywnych członków ekipy
     const wishMap = roomData.wishlist[bar.id] || {};
     const wishUserIds = Object.keys(wishMap).filter((uid) => wishMap[uid] && roomData.users[uid]);
     const wishNames = wishUserIds.map((uid) => roomData.users[uid].name);
     const iWantToGo = Boolean(currentUser && wishMap[currentUser.id]);
 
+    const activeCheckins = getActiveCheckinsForBar(bar.id);
+    const myCheckin = currentUser
+      ? activeCheckins.find((c) => c.userId === currentUser.id) || null
+      : null;
+
+    const walk = computeWalkingMetrics(bar.lat, bar.lng);
     const numericPrice = bar.beerPrice ? Number(bar.beerPrice) : null;
 
     return {
@@ -2008,6 +2261,9 @@ function getEnrichedBars() {
       wishCount: wishUserIds.length,
       wishNames,
       iWantToGo,
+      activeCheckins,
+      myCheckin,
+      walk,
       numericPrice: Number.isFinite(numericPrice) && numericPrice > 0 ? numericPrice : null
     };
   });
@@ -2061,6 +2317,7 @@ function getFilteredAndSortedBars() {
     if (query && !b.name.toLowerCase().includes(query) && !b.address.toLowerCase().includes(query)) {
       return false;
     }
+    if (filterVal === "live_now" && b.activeCheckins.length === 0) return false;
     if (filterVal === "rated" && b.stats.count === 0) return false;
     if (filterVal === "wishlist" && b.wishCount === 0) return false;
     if (filterVal === "unrated" && b.stats.count > 0) return false;
@@ -2073,6 +2330,11 @@ function getFilteredAndSortedBars() {
 
   list.sort((a, b) => {
     if (sortVal === "name") return a.name.localeCompare(b.name, "pl");
+    if (sortVal === "nearest") {
+      const dA = a.walk ? a.walk.meters : 999999;
+      const dB = b.walk ? b.walk.meters : 999999;
+      return dA - dB || b.stats.overall - a.stats.overall;
+    }
     if (sortVal === "cheapest_beer") {
       const pA = a.numericPrice ?? 9999;
       const pB = b.numericPrice ?? 9999;
@@ -2091,15 +2353,23 @@ function getFilteredAndSortedBars() {
 }
 
 function renderBarsTab() {
+  const allEnriched = getEnrichedBars();
   const bars = getFilteredAndSortedBars();
-  const totalInDb = Object.keys(roomData.bars || {}).length;
+  const totalInDb = allEnriched.length;
 
+  // Renderowanie pinezek i klastrów na mapie
   markersLayer.clearLayers();
   bars.forEach((bar) => {
+    const hasLive = bar.activeCheckins.length > 0;
     let pinClass = "map-pin";
     let text = "🍺 ?";
 
-    if (bar.stats.count > 0) {
+    if (hasLive) {
+      pinClass += " live-pin";
+      const avatars = bar.activeCheckins.slice(0, 2).map((c) => c.userAvatar).join("");
+      const scoreSuffix = bar.stats.count > 0 ? ` ${bar.stats.overall.toFixed(1)}` : "";
+      text = `${avatars}${scoreSuffix}`;
+    } else if (bar.stats.count > 0) {
       pinClass += bar.stats.overall >= 4.0 ? " rated-high" : " rated-mid";
       text = `🍺 ${bar.stats.overall.toFixed(1)}`;
     } else if (bar.wishCount > 0) {
@@ -2110,20 +2380,53 @@ function renderBarsTab() {
     const icon = L.divIcon({
       className: "",
       html: `<div class="${pinClass}">${text}</div>`,
-      iconSize: [60, 26],
-      iconAnchor: [30, 13]
+      iconSize: [64, 26],
+      iconAnchor: [32, 13]
     });
 
-    const marker = L.marker([bar.lat, bar.lng], { icon });
+    const marker = L.marker([bar.lat, bar.lng], {
+      icon,
+      hasLiveCheckin: hasLive,
+      zIndexOffset: hasLive ? 900 : 0
+    });
+
     marker.on("click", () => {
       switchSidebarTab("bars");
       openBarDetail(bar.id, true);
     });
-    marker.bindTooltip(escapeHtml(bar.name), { direction: "top", offset: [0, -10] });
+
+    const liveTip = hasLive
+      ? ` — 🟢 Teraz: ${bar.activeCheckins.map((c) => c.userName).join(", ")}`
+      : "";
+    const walkTip = bar.walk ? ` (${bar.walk.label})` : "";
+    marker.bindTooltip(`${escapeHtml(bar.name)}${escapeHtml(walkTip)}${escapeHtml(liveTip)}`, {
+      direction: "top",
+      offset: [0, -10]
+    });
+
     markersLayer.addLayer(marker);
   });
 
-  const listEl = document.getElementById("bar-list");
+  // Baner na żywo pokazujący wszystkich znajomych siedzących aktualnie na mieście
+  const liveBarsAcrossCity = allEnriched.filter((b) => b.activeCheckins.length > 0);
+  const liveBannerHtml = liveBarsAcrossCity.length > 0
+    ? `
+      <div class="live-now-banner">
+        <strong style="color:#6ee7b7; font-size:0.83rem;">🍻 Teraz na mieście (${liveBarsAcrossCity.reduce((s, b) => s + b.activeCheckins.length, 0)} os.):</strong>
+        ${liveBarsAcrossCity.map((b) => `
+          <div class="live-now-item" data-jump-bar="${escapeHtml(b.id)}">
+            <div>
+              <strong>${escapeHtml(b.name)}</strong>
+              <div class="muted small-text">
+                ${b.activeCheckins.map((c) => `${escapeHtml(c.userAvatar)} ${escapeHtml(c.userName)} (${c.remainingLabel})`).join(", ")}
+              </div>
+            </div>
+            <span class="live-pill">Pokaż ↗</span>
+          </div>
+        `).join("")}
+      </div>
+    `
+    : "";
 
   const importCallout = totalInDb <= 20
     ? `
@@ -2135,21 +2438,23 @@ function renderBarsTab() {
     `
     : "";
 
+  const listEl = document.getElementById("bar-list");
+
   if (bars.length === 0) {
     listEl.innerHTML = `
+      ${liveBannerHtml}
       ${importCallout}
       <div style="padding:14px; text-align:center;">
         <p class="muted" style="margin-bottom:10px;">Brak lokali spełniających wybrane filtry.</p>
         <button id="empty-gmaps-btn" class="btn-primary small">📍 Importuj z Google Maps</button>
       </div>
     `;
-    const b1 = listEl.querySelector("#sidebar-gmaps-import-btn");
-    if (b1) b1.addEventListener("click", openGoogleImportModal);
+    bindListExtraButtons(listEl);
     document.getElementById("empty-gmaps-btn").addEventListener("click", openGoogleImportModal);
     return;
   }
 
-  listEl.innerHTML = importCallout + bars.map((bar) => {
+  listEl.innerHTML = liveBannerHtml + importCallout + bars.map((bar) => {
     let badgeClass = "score-badge";
     let badgeText = "Nowy";
 
@@ -2161,9 +2466,20 @@ function renderBarsTab() {
       badgeText = `📌 ${bar.wishCount}`;
     }
 
+    const walkPart = bar.walk ? ` • <span class="walk-badge">🚶 ${escapeHtml(bar.walk.label)}</span>` : "";
     const pricePart = bar.numericPrice ? ` • 🍺 ${formatZl(bar.numericPrice)}` : "";
     const countPart = bar.stats.count ? ` • ${bar.stats.count} ocen` : "";
     const wishPart = bar.wishCount ? ` • 📌 ${bar.wishCount} chętnych` : "";
+
+    const liveRow = bar.activeCheckins.length > 0
+      ? `
+        <div style="margin-top:5px;">
+          <span class="live-pill">
+            🟢 Teraz: ${bar.activeCheckins.map((c) => `${escapeHtml(c.userAvatar)} ${escapeHtml(c.userName)} (${c.remainingLabel})`).join(", ")}
+          </span>
+        </div>
+      `
+      : "";
 
     const tagBadges = bar.tags.map((tid) => {
       const found = VENUE_TAGS.find((t) => t.id === tid);
@@ -2171,10 +2487,11 @@ function renderBarsTab() {
     }).join("");
 
     return `
-      <div class="bar-card" data-id="${escapeHtml(bar.id)}">
+      <div class="bar-card ${bar.activeCheckins.length > 0 ? "has-live-checkin" : ""}" data-id="${escapeHtml(bar.id)}">
         <div>
           <h3>${escapeHtml(bar.name)}</h3>
-          <div class="bar-meta">${escapeHtml(bar.address)}${pricePart}${countPart}${wishPart}</div>
+          <div class="bar-meta">${escapeHtml(bar.address)}${walkPart}${pricePart}${countPart}${wishPart}</div>
+          ${liveRow}
           ${tagBadges ? `<div class="mini-tags">${tagBadges}</div>` : ""}
         </div>
         <div class="${badgeClass}">${badgeText}</div>
@@ -2182,16 +2499,24 @@ function renderBarsTab() {
     `;
   }).join("");
 
-  const b1 = listEl.querySelector("#sidebar-gmaps-import-btn");
-  if (b1) b1.addEventListener("click", openGoogleImportModal);
+  bindListExtraButtons(listEl);
 
   listEl.querySelectorAll(".bar-card").forEach((card) => {
     card.addEventListener("click", () => openBarDetail(card.dataset.id, true));
   });
 }
 
+function bindListExtraButtons(container) {
+  const b1 = container.querySelector("#sidebar-gmaps-import-btn");
+  if (b1) b1.addEventListener("click", openGoogleImportModal);
+
+  container.querySelectorAll("[data-jump-bar]").forEach((row) => {
+    row.addEventListener("click", () => openBarDetail(row.dataset.jumpBar, true));
+  });
+}
+
 // ============================================================================
-// SZCZEGÓŁY BARU, UPRAWNIENIA DLA KAŻDEGO, ZABEZPIECZONA CENA I USUWANIE OCENY
+// SZCZEGÓŁY BARU (Z CHECK-INEM NA 3H, DYSTANSEM PIESZYM I ZAPISAMI 0 MS)
 // ============================================================================
 function openBarDetail(barId, flyTo = false) {
   const bar = getEnrichedBars().find((b) => b.id === barId);
@@ -2203,7 +2528,7 @@ function openBarDetail(barId, flyTo = false) {
   }
 
   selectedBarId = barId;
-  if (flyTo) map.flyTo([bar.lat, bar.lng], 16, { duration: 0.5 });
+  if (flyTo) map.flyTo([bar.lat, bar.lng], 17, { duration: 0.5 });
 
   document.getElementById("list-view").classList.add("hidden");
   const detailEl = document.getElementById("detail-view");
@@ -2238,10 +2563,34 @@ function openBarDetail(barId, flyTo = false) {
     <div>
       <h2>${escapeHtml(bar.name)}</h2>
       <p class="muted">
-        ${escapeHtml(bar.address)} •
-        <a href="${gmapsUrl}" target="_blank" rel="noopener" style="color:var(--accent);">Otwórz w Google Maps ↗</a>
+        ${escapeHtml(bar.address)}
+        ${bar.walk ? ` • <span class="walk-badge">🚶 ${escapeHtml(bar.walk.label)}</span>` : ""} •
+        <a href="${gmapsUrl}" target="_blank" rel="noopener" style="color:var(--accent);">Nawiguj w Google Maps ↗</a>
       </p>
       ${bar.wishNames.length > 0 ? `<p class="muted small-text" style="margin-top:4px; color:#93c5fd;">📌 Chętni na wyjście: ${escapeHtml(bar.wishNames.join(", "))}</p>` : ""}
+    </div>
+
+    <!-- Moduł 3: Status na żywo "Siedzę tu teraz!" (Check-in na 3 godziny) -->
+    <div class="checkin-box">
+      <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+        <div>
+          <strong style="color:#6ee7b7;">🍻 Status na żywo w lokalu</strong>
+          <div class="muted small-text">
+            ${bar.activeCheckins.length > 0
+              ? `Teraz na miejscu: <strong>${bar.activeCheckins.map((c) => `${escapeHtml(c.userAvatar)} ${escapeHtml(c.userName)} (jeszcze ${c.remainingLabel})`).join(", ")}</strong>`
+              : "Nikt ze znajomych jeszcze się tu dziś nie zameldował."}
+          </div>
+        </div>
+      </div>
+
+      ${bar.myCheckin ? `
+        <div style="display:flex; gap:6px;">
+          <button type="button" id="extend-checkin-btn" class="btn-secondary full-width">🔄 Przedłuż do 3h</button>
+          <button type="button" id="leave-checkin-btn" class="btn-danger full-width">🏃 Wychodzę z lokalu</button>
+        </div>
+      ` : `
+        <button type="button" id="start-checkin-btn" class="btn-green full-width">🍻 Siedzę tu teraz! (Check-in na 3h)</button>
+      `}
     </div>
 
     <div class="card-box">
@@ -2313,7 +2662,7 @@ function openBarDetail(barId, flyTo = false) {
         <textarea id="rate-comment" rows="2" placeholder="np. Świetne krafty na kranie, dobre jedzenie po 22">${escapeHtml(myExisting.comment || "")}</textarea>
       </div>
 
-      <button type="submit" class="btn-primary full-width">Zapisz moją ocenę</button>
+      <button type="submit" id="rate-submit-btn" class="btn-primary full-width">Zapisz moją ocenę</button>
       ${hasMyRating ? `<button type="button" id="clear-rating-btn" class="btn-danger full-width">🗑️ Usuń moją ocenę lokalu</button>` : ""}
     </form>
 
@@ -2345,17 +2694,32 @@ function openBarDetail(barId, flyTo = false) {
     document.getElementById("list-view").classList.remove("hidden");
   });
 
+  // Przyciski Check-inu na żywo
+  const startCheckinBtn = document.getElementById("start-checkin-btn");
+  if (startCheckinBtn) {
+    startCheckinBtn.addEventListener("click", () => checkInAtBar(bar.id));
+  }
+  const extendCheckinBtn = document.getElementById("extend-checkin-btn");
+  if (extendCheckinBtn) {
+    extendCheckinBtn.addEventListener("click", () => checkInAtBar(bar.id));
+  }
+  const leaveCheckinBtn = document.getElementById("leave-checkin-btn");
+  if (leaveCheckinBtn) {
+    leaveCheckinBtn.addEventListener("click", () => checkOutFromBar(bar.id));
+  }
+
   document.getElementById("wish-btn").addEventListener("click", async () => {
     if (!roomData.wishlist[bar.id]) roomData.wishlist[bar.id] = {};
     if (bar.iWantToGo) {
       delete roomData.wishlist[bar.id][currentUser.id];
+      renderEverything(false);
       await dbWritePath(activeRoomId, `wishlist/${bar.id}/${currentUser.id}`, "DELETE");
     } else {
       roomData.wishlist[bar.id][currentUser.id] = true;
+      renderEverything(false);
       await dbWritePath(activeRoomId, `wishlist/${bar.id}/${currentUser.id}`, "PUT", true);
     }
-    renderEverything(false);
-    await syncRoomFromCloud(false);
+    await syncRoomFromCloud(true);
   });
 
   detailEl.querySelectorAll(".toggle-venue-tag").forEach((chip) => {
@@ -2365,13 +2729,12 @@ function openBarDetail(barId, flyTo = false) {
         ? bar.tags.filter((x) => x !== tid)
         : [...bar.tags, tid];
       if (roomData.bars[bar.id]) roomData.bars[bar.id].tags = nextTags;
-      await dbWritePath(activeRoomId, `bars/${bar.id}/tags`, "PUT", nextTags);
       renderEverything(false);
-      await syncRoomFromCloud(false);
+      await dbWritePath(activeRoomId, `bars/${bar.id}/tags`, "PUT", nextTags);
+      await syncRoomFromCloud(true);
     });
   });
 
-  // Edycja, przesuwanie i usuwanie baru aktywne dla każdego zalogowanego członka ekipy
   document.getElementById("edit-bar-btn").addEventListener("click", () => openBarModal(bar));
 
   document.getElementById("move-bar-btn").addEventListener("click", () => {
@@ -2384,15 +2747,16 @@ function openBarDetail(barId, flyTo = false) {
     delete roomData.bars[bar.id];
     delete roomData.ratings[bar.id];
     delete roomData.wishlist[bar.id];
+    if (roomData.checkins) delete roomData.checkins[bar.id];
     selectedBarId = null;
+    renderEverything(false);
     await dbWritePath(activeRoomId, `bars/${bar.id}`, "DELETE");
     await dbWritePath(activeRoomId, `ratings/${bar.id}`, "DELETE");
     await dbWritePath(activeRoomId, `wishlist/${bar.id}`, "DELETE");
-    renderEverything(false);
-    await syncRoomFromCloud(false);
+    await dbWritePath(activeRoomId, `checkins/${bar.id}`, "DELETE");
+    await syncRoomFromCloud(true);
   });
 
-  // Czyszczenie błędnie wpisanej ceny piwa
   const clearPriceBtn = document.getElementById("clear-beer-price-btn");
   if (clearPriceBtn) {
     clearPriceBtn.addEventListener("click", async () => {
@@ -2401,14 +2765,13 @@ function openBarDetail(barId, flyTo = false) {
         delete roomData.bars[bar.id].beerPrice;
         delete roomData.bars[bar.id].beerPriceBy;
         delete roomData.bars[bar.id].beerPriceDate;
+        renderEverything(false);
         await dbWritePath(activeRoomId, `bars/${bar.id}`, "PUT", roomData.bars[bar.id]);
       }
-      renderEverything(false);
-      await syncRoomFromCloud(false);
+      await syncRoomFromCloud(true);
     });
   }
 
-  // Usuwanie własnej oceny lokalu
   const clearRatingBtn = document.getElementById("clear-rating-btn");
   if (clearRatingBtn) {
     clearRatingBtn.addEventListener("click", async () => {
@@ -2416,9 +2779,9 @@ function openBarDetail(barId, flyTo = false) {
       if (roomData.ratings[bar.id]) {
         delete roomData.ratings[bar.id][currentUser.id];
       }
-      await dbWritePath(activeRoomId, `ratings/${bar.id}/${currentUser.id}`, "DELETE");
       renderEverything(false);
-      await syncRoomFromCloud(false);
+      await dbWritePath(activeRoomId, `ratings/${bar.id}/${currentUser.id}`, "DELETE");
+      await syncRoomFromCloud(true);
     });
   }
 
@@ -2432,6 +2795,7 @@ function openBarDetail(barId, flyTo = false) {
     });
   });
 
+  // Natychmiastowy zapis oceny w pamięci (0 ms) + synchronizacja w tle z Firebase
   document.getElementById("rate-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const priceErrEl = document.getElementById("rate-price-error");
@@ -2466,25 +2830,32 @@ function openBarDetail(barId, flyTo = false) {
 
     if (!roomData.ratings[bar.id]) roomData.ratings[bar.id] = {};
     roomData.ratings[bar.id][currentUser.id] = ratingPayload;
-    await dbWritePath(activeRoomId, `ratings/${bar.id}/${currentUser.id}`, "PUT", ratingPayload);
 
+    let pricePatch = null;
     if (validatedPrice !== null) {
-      const pricePatch = {
+      pricePatch = {
         beerPrice: validatedPrice,
         beerPriceBy: currentUser.name,
         beerPriceDate: today
       };
       if (roomData.bars[bar.id]) Object.assign(roomData.bars[bar.id], pricePatch);
+    }
+
+    if (bar.iWantToGo && roomData.wishlist[bar.id]) {
+      delete roomData.wishlist[bar.id][currentUser.id];
+    }
+
+    // Odśwież kartę i średnią natychmiast w 0 ms (przycisk usuwania oceny pojawia się od razu)
+    renderEverything(false);
+
+    await dbWritePath(activeRoomId, `ratings/${bar.id}/${currentUser.id}`, "PUT", ratingPayload);
+    if (pricePatch) {
       await dbWritePath(activeRoomId, `bars/${bar.id}`, "PATCH", pricePatch);
     }
-
     if (bar.iWantToGo) {
-      if (roomData.wishlist[bar.id]) delete roomData.wishlist[bar.id][currentUser.id];
       await dbWritePath(activeRoomId, `wishlist/${bar.id}/${currentUser.id}`, "DELETE");
     }
-
-    renderEverything(false);
-    await syncRoomFromCloud(false);
+    await syncRoomFromCloud(true);
   });
 }
 
@@ -2507,7 +2878,7 @@ function renderStarButtons(cat, currentVal) {
 }
 
 // ============================================================================
-// ZAKŁADKA 2: USTAWKA (ODPORNA NA USUNIĘTYCH UŻYTKOWNIKÓW)
+// ZAKŁADKA 2: USTAWKA
 // ============================================================================
 function renderMeetupTab() {
   const wrap = document.getElementById("meetup-content");
@@ -2544,7 +2915,6 @@ function renderMeetupTab() {
     else if (status === "out") outNames.push(uName);
   });
 
-  // Licz tylko głosy aktywnych członków ekipy
   const activeVoteEntries = Object.entries(votes).filter(([uid]) => Boolean(roomData.users[uid]));
   const totalVotes = activeVoteEntries.length || 1;
   const canClose = currentUser && (currentUser.role === "admin" || currentUser.name === m.createdBy);
@@ -2620,8 +2990,9 @@ function renderMeetupTab() {
     endBtn.addEventListener("click", async () => {
       if (!confirm("Zakończyć bieżącą ustawkę?")) return;
       roomData.meetup = null;
+      renderEverything(false);
       await dbWritePath(activeRoomId, "meetup", "DELETE");
-      await syncRoomFromCloud(false);
+      await syncRoomFromCloud(true);
     });
   }
 }
@@ -2663,9 +3034,10 @@ async function handleCreateMeetup(e) {
   };
 
   roomData.meetup = payload;
-  await dbWritePath(activeRoomId, "meetup", "PUT", payload);
   document.getElementById("meetup-modal").classList.add("hidden");
-  await syncRoomFromCloud(false);
+  renderEverything(false);
+  await dbWritePath(activeRoomId, "meetup", "PUT", payload);
+  await syncRoomFromCloud(true);
 }
 
 // ============================================================================
@@ -2787,7 +3159,7 @@ function renderStatsTab() {
 }
 
 // ============================================================================
-// ZAKŁADKA 4: EKIPA I PANEL ADMINA (OCENY ZOSTAJĄ, CHCĘ TU IŚĆ ZNIKA PRZY USUNIĘCIU)
+// ZAKŁADKA 4: EKIPA I PANEL ADMINA
 // ============================================================================
 function buildInviteUrl(userCode = "", inviteToken = "") {
   const url = new URL(window.location.href);
@@ -2807,12 +3179,10 @@ function buildInviteUrl(userCode = "", inviteToken = "") {
   return url.toString();
 }
 
-// Usuwa członka ekipy + wszystkie jego "Chcę tu iść" + głosy w Ustawce, ZACHOWUJĄC jego oceny barów!
 async function removeMemberFromCrew(uid) {
   delete roomData.users[uid];
   await dbWritePath(activeRoomId, `users/${uid}`, "DELETE");
 
-  // Wyczyść wszystkie "Chcę tu iść" (wishlist) tej osoby we wszystkich lokalach
   for (const barId of Object.keys(roomData.wishlist || {})) {
     if (roomData.wishlist[barId] && roomData.wishlist[barId][uid]) {
       delete roomData.wishlist[barId][uid];
@@ -2820,7 +3190,13 @@ async function removeMemberFromCrew(uid) {
     }
   }
 
-  // Wyczyść głosy i deklaracje w aktywnej Ustawce
+  for (const barId of Object.keys(roomData.checkins || {})) {
+    if (roomData.checkins[barId] && roomData.checkins[barId][uid]) {
+      delete roomData.checkins[barId][uid];
+      await dbWritePath(activeRoomId, `checkins/${barId}/${uid}`, "DELETE");
+    }
+  }
+
   if (roomData.meetup) {
     if (roomData.meetup.votes && roomData.meetup.votes[uid]) {
       delete roomData.meetup.votes[uid];
@@ -2940,7 +3316,6 @@ function renderCrewTab() {
           const uid = "u_" + Date.now();
           const inviteToken = (await sha256Hex("INV_" + codeHash)).slice(0, 32);
 
-          // W Firebase zapisujemy wyłącznie skrót SHA-256 i token zaproszenia (bez jawnego codePreview!)
           const newMember = {
             id: uid,
             name,
